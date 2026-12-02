@@ -10,6 +10,24 @@ enum class PhotoFormat(val title: String) {
     RAW_JPEG("RAW+JPEG"),
     RAW("RAW"),
     JPEG("JPEG"),
+    STACK("Прогр. RAW"),
+}
+
+/**
+ * Режимы программного RAW: группы кадров (поправка экспозиции в ступенях, число кадров).
+ * Первая группа - опорная.
+ */
+enum class StackPreset(
+    val title: String,
+    val groups: List<Pair<Double, Int>>,
+    val deghost: Boolean,
+    val slowFps: Boolean,
+    val maxExpNs: Long,
+) {
+    HDR("HDR", listOf(0.0 to 3, -2.0 to 2, 1.0 to 2), true, false, 50_000_000L),
+    CLEAN("Без шума", listOf(0.0 to 8), true, false, 50_000_000L),
+    NIGHT("Ночь", listOf(0.0 to 10, -1.5 to 2), true, true, 125_000_000L),
+    LONG("Длинная выдержка", listOf(0.0 to 24), false, true, 125_000_000L),
 }
 
 enum class FlashMode(val title: String) {
@@ -36,6 +54,8 @@ class CaptureSettings {
 
     @Volatile var flash = FlashMode.OFF
     @Volatile var format = PhotoFormat.RAW_JPEG
+    @Volatile var stackPreset = StackPreset.HDR
+    @Volatile var zoomRatio = 1f
 }
 
 object Values {
@@ -86,6 +106,9 @@ object Values {
             "$t\""
         }
     }
+
+    fun zoomText(z: Float): String =
+        (if (abs(z - z.roundToInt()) < 0.05f) z.roundToInt().toString() else String.format(Locale.US, "%.1f", z)) + "x"
 
     fun focusText(diopters: Float): String {
         if (diopters <= 0.01f) return "∞"

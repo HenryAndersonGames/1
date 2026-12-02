@@ -24,6 +24,30 @@ class CameraInfo(val id: String, val ch: CameraCharacteristics) {
     private val map = ch.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP)
 
     val jpegSize: Size? = map?.getOutputSizes(ImageFormat.JPEG)?.maxByOrNull { it.width.toLong() * it.height }
+
+    /** Скрытые «high-res» размеры JPEG (бывают больше обычного списка). */
+    val jpegHiRes: Size? = map?.getHighResolutionOutputSizes(ImageFormat.JPEG)
+        ?.filter { jpegSize == null || it.width.toLong() * it.height > jpegSize.width.toLong() * jpegSize.height }
+        ?.maxByOrNull { it.width.toLong() * it.height }
+
+    /** YUV для программного RAW: самый большой размер до ~12.6 Мп (иначе не хватит памяти). */
+    val yuvSizes: List<Size> = (
+        (map?.getOutputSizes(ImageFormat.YUV_420_888) ?: emptyArray()) +
+            (map?.getHighResolutionOutputSizes(ImageFormat.YUV_420_888) ?: emptyArray())
+        ).filter { it.width.toLong() * it.height <= 12_600_000L }
+        .sortedByDescending { it.width.toLong() * it.height }
+        .distinct()
+
+    /** Диапазон зума (Android 11+). Меньше 1 - значит доступен широкоугольный модуль. */
+    val zoomRange: Range<Float>? =
+        if (android.os.Build.VERSION.SDK_INT >= 30) ch.get(CameraCharacteristics.CONTROL_ZOOM_RATIO_RANGE) else null
+
+    val tonemapModes: Set<Int> = ch.get(CameraCharacteristics.TONEMAP_AVAILABLE_TONE_MAP_MODES)?.toSet() ?: emptySet()
+    val maxCurvePoints: Int = ch.get(CameraCharacteristics.TONEMAP_MAX_CURVE_POINTS) ?: 0
+    val fpsRanges: List<Range<Int>> = ch.get(CameraCharacteristics.CONTROL_AE_AVAILABLE_TARGET_FPS_RANGES)?.toList() ?: emptyList()
+
+    /** Самый «медленный» диапазон кадров - разрешает автоматике более длинные выдержки. */
+    val slowFpsRange: Range<Int>? = fpsRanges.minWithOrNull(compareBy<Range<Int>>({ it.lower }, { it.upper }))
     val rawSize: Size? = (
         (map?.getOutputSizes(ImageFormat.RAW_SENSOR) ?: emptyArray()) +
             (map?.getHighResolutionOutputSizes(ImageFormat.RAW_SENSOR) ?: emptyArray())
@@ -34,10 +58,19 @@ class CameraInfo(val id: String, val ch: CameraCharacteristics) {
 
     /** Пробуем RAW, если есть хоть какой-то RAW-поток (некоторые Samsung не ставят флаг). */
     val rawSupported: Boolean = rawSize != null
-    val manualSensor: Boolean = CameraMetadata.REQUEST_AVAILABLE_CAPABILITIES_MANUAL_SENSOR in caps
+    /** Официально заявленный ручной режим. */
+    val manualSensorOfficial: Boolean = CameraMetadata.REQUEST_AVAILABLE_CAPABILITIES_MANUAL_SENSOR in caps
+
+    /**
+     * Пробуем ручные ISO/выдержку и без флага, если камера сообщает их диапазоны:
+     * многие телефоны (особенно на MediaTek) их всё равно выполняют. Работает ли - проверяем по факту.
+     */
+    val manualSensor: Boolean = manualSensorOfficial ||
+        (ch.get(CameraCharacteristics.SENSOR_INFO_SENSITIVITY_RANGE) != null &&
+            ch.get(CameraCharacteristics.SENSOR_INFO_EXPOSURE_TIME_RANGE) != null)
 
     val minFocus: Float = ch.get(CameraCharacteristics.LENS_INFO_MINIMUM_FOCUS_DISTANCE) ?: 0f
-    val manualFocus: Boolean = manualSensor && minFocus > 0f
+    val manualFocus: Boolean = minFocus > 0f
 
     val afModes: Set<Int> = ch.get(CameraCharacteristics.CONTROL_AF_AVAILABLE_MODES)?.toSet() ?: emptySet()
     val hasAf: Boolean = CameraMetadata.CONTROL_AF_MODE_AUTO in afModes ||
@@ -94,9 +127,9 @@ class CameraInfo(val id: String, val ch: CameraCharacteristics) {
         }
 
     /** Размер превью с тем же соотношением сторон, что и фото, не больше ~1080p. */
-    fun previewSize(): Size {
+    fun previewSize(output: Size? = null): Size {
         val sizes = map?.getOutputSizes(SurfaceTexture::class.java) ?: return Size(1440, 1080)
-        val target = jpegSize ?: Size(4, 3)
+        val target = output ?: jpegSize ?: Size(4, 3)
         val aspect = target.width.toDouble() / target.height
         val fitting = sizes.filter { it.width <= 1920 && it.height <= 1440 }
         val sameAspect = fitting.filter { abs(it.width.toDouble() / it.height - aspect) < 0.02 }
@@ -148,7 +181,9 @@ class CameraInfo(val id: String, val ch: CameraCharacteristics) {
                 sb.appendLine("id $id: $facing ${c.equivFocal}мм, ${c.hardwareLevelName()}" +
                     (if (id in official) "" else ", скрытая"))
                 sb.appendLine("  RAW флаг: ${if (c.rawCapability) "да" else "нет"}, RAW: ${rawStd ?: "-"}, hi-res: ${rawHi ?: "-"}, max-res: ${rawMax ?: "-"}, RAW10: ${if (raw10) "да" else "нет"}")
-                sb.appendLine("  ручной режим: ${if (c.manualSensor) "да" else "нет"}, JPEG: ${c.jpegSize ?: "-"}")
+                sb.appendLine("  ручной режим (флаг): ${if (c.manualSensorOfficial) "да" else "нет"}, JPEG: ${c.jpegSize ?: "-"}, JPEG hi-res: ${c.jpegHiRes ?: "-"}")
+                sb.appendLine("  YUV: ${c.yuvSizes.firstOrNull() ?: "-"}, зум: ${c.zoomRange ?: "-"}, тон.кривые: ${c.tonemapModes.sorted().joinToString()}")
+                sb.appendLine("  FPS: ${c.fpsRanges.joinToString()}")
                 if (ch.physicalCameraIds.isNotEmpty()) sb.appendLine("  физические модули: ${ch.physicalCameraIds.joinToString()}")
             }
             return sb.toString()

@@ -20,6 +20,7 @@ import android.hardware.camera2.TotalCaptureResult
 import android.hardware.camera2.params.MeteringRectangle
 import android.hardware.camera2.params.OutputConfiguration
 import android.hardware.camera2.params.SessionConfiguration
+import android.hardware.camera2.params.TonemapCurve
 import android.media.ExifInterface
 import android.media.Image
 import android.media.ImageReader
@@ -43,6 +44,9 @@ import java.util.concurrent.Executors
 import java.util.concurrent.Semaphore
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
+import kotlin.math.abs
+import kotlin.math.ln
+import kotlin.math.min
 import kotlin.math.pow
 import kotlin.math.roundToInt
 
@@ -59,6 +63,8 @@ class CameraController(
         fun onShotSaved(uri: Uri?, mime: String?, thumb: Bitmap?, message: String?)
         fun onFocusResult(success: Boolean)
         fun onError(message: String)
+        fun onStackProgress(text: String?)
+        fun onManualRejected()
     }
 
     private class Shot(
@@ -104,6 +110,7 @@ class CameraController(
     private var previewSurface: Surface? = null
     private var jpegReader: ImageReader? = null
     private var rawReader: ImageReader? = null
+    private var yuvReader: ImageReader? = null
 
     // Последние значения автоэкспозиции, нужны для полуавтоматики (приоритет ISO/выдержки).
     @Volatile var lastIso = 100
@@ -140,11 +147,20 @@ class CameraController(
         stopThread()
     }
 
-    fun switchTo(info: CameraInfo) {
+    fun switchTo(info: CameraInfo, zoom: Float = 1f) {
+        if (state == STATE_STACK) return
         closeCamera()
         current = info
+        settings.zoomRatio = zoom
         tapRegions = null
+        manualMismatch = 0
         openCamera()
+    }
+
+    /** Переоткрыть текущую камеру (например, при смене обычной съёмки на программный RAW). */
+    fun reopen() {
+        val info = current ?: return
+        switchTo(info, settings.zoomRatio)
     }
 
     private val surfaceListener = object : TextureView.SurfaceTextureListener {
@@ -184,9 +200,6 @@ class CameraController(
             return
         }
         current = info
-        val preview = info.previewSize()
-        // Телефон в портрете: ширина/высота превью меняются местами.
-        textureView.setAspectRatio(preview.height, preview.width)
         try {
             if (!openLock.tryAcquire(3, TimeUnit.SECONDS)) {
                 listener.onError("Камера занята")
@@ -211,12 +224,15 @@ class CameraController(
             // Ридеры закрываем после сохранения уже снятых кадров.
             val jr = jpegReader
             val rr = rawReader
+            val yr = yuvReader
             jpegReader = null
             rawReader = null
+            yuvReader = null
             saver.execute {
                 try { jr?.close() } catch (_: Exception) {}
                 try { rr?.close() } catch (_: Exception) {}
             }
+            stackExec.execute { try { yr?.close() } catch (_: Exception) {} }
             previewSurface?.release()
             previewSurface = null
         } catch (_: InterruptedException) {
@@ -229,7 +245,7 @@ class CameraController(
         override fun onOpened(camera: CameraDevice) {
             openLock.release()
             device = camera
-            createSession(current?.rawSupported == true)
+            current?.let { createSession(plansFor(it)) }
         }
 
         override fun onDisconnected(camera: CameraDevice) {
@@ -248,13 +264,44 @@ class CameraController(
 
     // ---------- Сессия ----------
 
-    private fun createSession(includeRaw: Boolean) {
+    /** Вариант набора потоков. Пробуем по очереди, пока камера не согласится. */
+    private data class SessionPlan(val jpeg: Size?, val raw: Size?, val yuv: Size?)
+
+    @Volatile var activeOutput: Size? = null
+        private set
+    @Volatile var stackActive = false
+        private set
+
+    private fun plansFor(info: CameraInfo): List<SessionPlan> {
+        if (settings.format == PhotoFormat.STACK && info.yuvSizes.isNotEmpty()) {
+            return info.yuvSizes.take(3).map { SessionPlan(null, null, it) }
+        }
+        val raw = if (info.rawSupported) info.rawSize else null
+        val plans = ArrayList<SessionPlan>()
+        if (info.jpegHiRes != null) {
+            if (raw != null) plans.add(SessionPlan(info.jpegHiRes, raw, null))
+            plans.add(SessionPlan(info.jpegHiRes, null, null))
+        }
+        if (raw != null) plans.add(SessionPlan(info.jpegSize, raw, null))
+        plans.add(SessionPlan(info.jpegSize, null, null))
+        // Обычный порядок: сначала с RAW, потом без; hi-res - только если он есть.
+        return plans.distinct()
+    }
+
+    private fun createSession(plans: List<SessionPlan>, index: Int = 0) {
         val dev = device ?: return
         val info = current ?: return
         val tex = textureView.surfaceTexture ?: return
         val handler = bg ?: return
-        val preview = info.previewSize()
+        if (index >= plans.size) {
+            main.post { listener.onError("Не удалось запустить камеру") }
+            return
+        }
+        val plan = plans[index]
+        val output = plan.yuv ?: plan.jpeg ?: info.previewSize()
+        val preview = info.previewSize(output)
         tex.setDefaultBufferSize(preview.width, preview.height)
+        main.post { textureView.setAspectRatio(preview.height, preview.width) }
 
         previewSurface?.release()
         val surface = Surface(tex)
@@ -262,17 +309,25 @@ class CameraController(
 
         jpegReader?.close()
         rawReader?.close()
-        val jpegSize = info.jpegSize ?: preview
-        jpegReader = ImageReader.newInstance(jpegSize.width, jpegSize.height, ImageFormat.JPEG, 3).apply {
-            setOnImageAvailableListener({ onJpeg(it) }, handler)
+        yuvReader?.close()
+        jpegReader = plan.jpeg?.let { sz ->
+            ImageReader.newInstance(sz.width, sz.height, ImageFormat.JPEG, 3).apply {
+                setOnImageAvailableListener({ onJpeg(it) }, handler)
+            }
         }
-        rawReader = if (includeRaw && info.rawSize != null) {
-            ImageReader.newInstance(info.rawSize.width, info.rawSize.height, ImageFormat.RAW_SENSOR, 3).apply {
+        rawReader = plan.raw?.let { sz ->
+            ImageReader.newInstance(sz.width, sz.height, ImageFormat.RAW_SENSOR, 3).apply {
                 setOnImageAvailableListener({ onRaw(it) }, handler)
             }
-        } else null
+        }
+        yuvReader = plan.yuv?.let { sz ->
+            ImageReader.newInstance(sz.width, sz.height, ImageFormat.YUV_420_888, 4).apply {
+                setOnImageAvailableListener({ r -> try { r.acquireNextImage()?.close() } catch (_: Exception) {} }, handler)
+            }
+        }
 
-        val outputs = listOfNotNull(surface, jpegReader?.surface, rawReader?.surface).map { OutputConfiguration(it) }
+        val outputs = listOfNotNull(surface, jpegReader?.surface, rawReader?.surface, yuvReader?.surface)
+            .map { OutputConfiguration(it) }
         val executor = Executor { handler.post(it) }
         val config = SessionConfiguration(
             SessionConfiguration.SESSION_REGULAR, outputs, executor,
@@ -281,6 +336,8 @@ class CameraController(
                     if (device != dev) return
                     session = s
                     rawActive = rawReader != null
+                    stackActive = yuvReader != null
+                    activeOutput = output
                     state = STATE_PREVIEW
                     updatePreviewNow()
                     val raw = rawActive
@@ -288,19 +345,16 @@ class CameraController(
                 }
 
                 override fun onConfigureFailed(s: CameraCaptureSession) {
-                    if (includeRaw) {
-                        Log.w(TAG, "RAW+JPEG сессия не создалась, пробуем без RAW")
-                        createSession(false)
-                    } else {
-                        main.post { listener.onError("Не удалось запустить камеру") }
-                    }
+                    Log.w(TAG, "Сессия $plan не создалась, пробуем следующий вариант")
+                    createSession(plans, index + 1)
                 }
             },
         )
         try {
             dev.createCaptureSession(config)
         } catch (e: Exception) {
-            main.post { listener.onError("Ошибка сессии: ${e.message}") }
+            Log.w(TAG, "createCaptureSession", e)
+            createSession(plans, index + 1)
         }
     }
 
@@ -308,8 +362,20 @@ class CameraController(
 
     fun isManualExposure(): Boolean {
         val info = current ?: return false
-        return settings.proMode && info.manualSensor && (!settings.isoAuto || !settings.shutterAuto)
+        return settings.proMode && manualExposureUsable(info) && (!settings.isoAuto || !settings.shutterAuto)
     }
+
+    /** Ручные ISO/выдержка доступны (заявлены или не отвергнуты проверкой). */
+    fun manualExposureUsable(info: CameraInfo): Boolean = info.manualSensor && info.id !in manualRejected
+
+    /** Камера реально выполняет ручные ISO/выдержку (проверено по результатам кадров). */
+    fun manualConfirmed(info: CameraInfo): Boolean = info.manualSensorOfficial || info.id in manualConfirmedIds
+
+    private val manualRejected = HashSet<String>()
+    private val manualConfirmedIds = HashSet<String>()
+    @Volatile private var manualMismatch = 0
+    @Volatile private var requestedPreviewIso = 0
+    @Volatile private var requestedPreviewExp = 0L
 
     fun isManualFocus(): Boolean {
         val info = current ?: return false
@@ -334,6 +400,12 @@ class CameraController(
         val s = settings
         b.set(CaptureRequest.CONTROL_MODE, CameraMetadata.CONTROL_MODE_AUTO)
 
+        // Зум (на некоторых Samsung меньше 1x включает широкоугольный модуль)
+        val zr = info.zoomRange
+        if (android.os.Build.VERSION.SDK_INT >= 30 && zr != null) {
+            b.set(CaptureRequest.CONTROL_ZOOM_RATIO, s.zoomRatio.coerceIn(zr.lower, zr.upper))
+        }
+
         // Экспозиция
         if (isManualExposure()) {
             b.set(CaptureRequest.CONTROL_AE_MODE, CameraMetadata.CONTROL_AE_MODE_OFF)
@@ -346,6 +418,10 @@ class CameraController(
             b.set(CaptureRequest.SENSOR_SENSITIVITY, iso)
             b.set(CaptureRequest.SENSOR_EXPOSURE_TIME, exp)
             b.set(CaptureRequest.SENSOR_FRAME_DURATION, exp)
+            if (!forCapture) {
+                requestedPreviewIso = iso
+                requestedPreviewExp = exp
+            }
             val flash = forCapture && s.flash == FlashMode.ON && info.hasFlash
             b.set(
                 CaptureRequest.FLASH_MODE,
@@ -519,6 +595,13 @@ class CameraController(
         val info = current ?: return
         val s = session ?: return
         if (state != STATE_PREVIEW) return
+        if (stackActive) {
+            if (stackBusy) return
+            stackBusy = true
+            state = STATE_STACK
+            stackExec.execute { runStackSafe() }
+            return
+        }
         if (shots.size >= 2) return // ещё сохраняются предыдущие кадры
 
         val wantRaw = rawActive && settings.format != PhotoFormat.JPEG
@@ -623,6 +706,10 @@ class CameraController(
             lastExp = exp
         }
         if (focus != null) lastFocus = focus
+        frameCounter++
+        lastAeState = result.get(CaptureResult.CONTROL_AE_STATE)
+        lastComp = result.get(CaptureResult.CONTROL_AE_EXPOSURE_COMPENSATION)
+        checkManualHonored(iso, exp)
 
         val now = SystemClock.elapsedRealtime()
         if (now - lastReadoutAt > 200 && iso != null && exp != null) {
@@ -792,6 +879,296 @@ class CameraController(
         else -> ExifInterface.ORIENTATION_NORMAL
     }
 
+    // ---------- Проверка ручного режима ----------
+
+    /** Применились ли ручные ISO/выдержку на самом деле. Если нет - отключаем их для этой камеры. */
+    private fun checkManualHonored(iso: Int?, exp: Long?) {
+        val info = current ?: return
+        if (state != STATE_PREVIEW || !isManualExposure() || info.manualSensorOfficial) {
+            manualMismatch = 0
+            return
+        }
+        if (iso == null || exp == null || requestedPreviewIso == 0) return
+        val isoOk = abs(iso - requestedPreviewIso) <= requestedPreviewIso * 0.2
+        val expOk = abs(exp - requestedPreviewExp) <= requestedPreviewExp * 0.2
+        if (isoOk && expOk) {
+            manualMismatch = 0
+            manualConfirmedIds.add(info.id)
+        } else if (info.id !in manualConfirmedIds) {
+            manualMismatch++
+            if (manualMismatch > 20) {
+                manualRejected.add(info.id)
+                manualMismatch = 0
+                updatePreviewNow()
+                main.post { listener.onManualRejected() }
+            }
+        }
+    }
+
+    // ---------- Программный RAW (серия кадров) ----------
+
+    private val stackExec = Executors.newSingleThreadExecutor()
+    private val procExec = Executors.newSingleThreadExecutor()
+    @Volatile private var frameCounter = 0L
+    @Volatile private var lastAeState: Int? = null
+    @Volatile private var lastComp: Int? = null
+
+    private enum class Tonemap { PRESET_SRGB, GAMMA22, CURVE_SRGB, DEFAULT }
+
+    private fun tonemapFor(info: CameraInfo): Tonemap = when {
+        CameraMetadata.TONEMAP_MODE_PRESET_CURVE in info.tonemapModes -> Tonemap.PRESET_SRGB
+        CameraMetadata.TONEMAP_MODE_GAMMA_VALUE in info.tonemapModes -> Tonemap.GAMMA22
+        CameraMetadata.TONEMAP_MODE_CONTRAST_CURVE in info.tonemapModes && info.maxCurvePoints >= 16 -> Tonemap.CURVE_SRGB
+        else -> Tonemap.DEFAULT
+    }
+
+    private fun srgbCurve(points: Int): FloatArray {
+        val out = FloatArray(points * 2)
+        for (i in 0 until points) {
+            val x = i / (points - 1f)
+            val y = if (x <= 0.0031308f) x * 12.92f else (1.055 * x.toDouble().pow(1 / 2.4) - 0.055).toFloat()
+            out[i * 2] = x
+            out[i * 2 + 1] = y.coerceIn(0f, 1f)
+        }
+        return out
+    }
+
+    /** Запрос кадра серии: минимум «улучшайзеров» ISP, известная тоновая кривая. */
+    private fun stackRequest(
+        info: CameraInfo,
+        preset: StackPreset,
+        tm: Tonemap,
+        manual: Pair<Int, Long>?,
+        comp: Int,
+        lock: Boolean,
+        toYuv: Boolean,
+    ): CaptureRequest.Builder? {
+        val dev = device ?: return null
+        val preview = previewSurface ?: return null
+        val b = dev.createCaptureRequest(
+            if (toYuv) CameraDevice.TEMPLATE_STILL_CAPTURE else CameraDevice.TEMPLATE_PREVIEW,
+        )
+        b.addTarget(preview)
+        if (toYuv) yuvReader?.surface?.let { b.addTarget(it) } ?: return null
+        applySettings(b, forCapture = toYuv, includeRaw = false)
+        if (manual != null) {
+            b.set(CaptureRequest.CONTROL_AE_MODE, CameraMetadata.CONTROL_AE_MODE_OFF)
+            b.set(CaptureRequest.SENSOR_SENSITIVITY, manual.first)
+            b.set(CaptureRequest.SENSOR_EXPOSURE_TIME, manual.second)
+            b.set(CaptureRequest.SENSOR_FRAME_DURATION, manual.second)
+        } else {
+            b.set(CaptureRequest.CONTROL_AE_MODE, CameraMetadata.CONTROL_AE_MODE_ON)
+            b.set(CaptureRequest.CONTROL_AE_EXPOSURE_COMPENSATION, comp)
+            b.set(CaptureRequest.CONTROL_AE_LOCK, lock)
+            if (preset.slowFps) info.slowFpsRange?.let { b.set(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, it) }
+        }
+        if (toYuv) {
+            when {
+                CameraMetadata.NOISE_REDUCTION_MODE_MINIMAL in info.nrModes ->
+                    b.set(CaptureRequest.NOISE_REDUCTION_MODE, CameraMetadata.NOISE_REDUCTION_MODE_MINIMAL)
+                CameraMetadata.NOISE_REDUCTION_MODE_FAST in info.nrModes ->
+                    b.set(CaptureRequest.NOISE_REDUCTION_MODE, CameraMetadata.NOISE_REDUCTION_MODE_FAST)
+            }
+            if (CameraMetadata.EDGE_MODE_OFF in info.edgeModes) {
+                b.set(CaptureRequest.EDGE_MODE, CameraMetadata.EDGE_MODE_OFF)
+            }
+            when (tm) {
+                Tonemap.PRESET_SRGB -> {
+                    b.set(CaptureRequest.TONEMAP_MODE, CameraMetadata.TONEMAP_MODE_PRESET_CURVE)
+                    b.set(CaptureRequest.TONEMAP_PRESET_CURVE, CameraMetadata.TONEMAP_PRESET_CURVE_SRGB)
+                }
+                Tonemap.GAMMA22 -> {
+                    b.set(CaptureRequest.TONEMAP_MODE, CameraMetadata.TONEMAP_MODE_GAMMA_VALUE)
+                    b.set(CaptureRequest.TONEMAP_GAMMA, 2.2f)
+                }
+                Tonemap.CURVE_SRGB -> {
+                    val c = srgbCurve(min(32, info.maxCurvePoints))
+                    b.set(CaptureRequest.TONEMAP_MODE, CameraMetadata.TONEMAP_MODE_CONTRAST_CURVE)
+                    b.set(CaptureRequest.TONEMAP_CURVE, TonemapCurve(c, c, c))
+                }
+                Tonemap.DEFAULT -> {}
+            }
+        }
+        return b
+    }
+
+    /** Делит «количество света» на выдержку и ISO: сначала выдержка (до предела), потом ISO. */
+    private fun splitExposure(info: CameraInfo, product: Double, maxExp: Long): Pair<Int, Long> {
+        val isoMin = info.isoRange.lower
+        var exp = min(maxExp.toDouble(), product / isoMin).toLong()
+        exp = info.clampExp(exp)
+        var iso = (product / exp).roundToInt()
+        if (iso > info.isoRange.upper) {
+            iso = info.isoRange.upper
+            exp = info.clampExp((product / iso).toLong())
+        }
+        return info.clampIso(iso) to exp
+    }
+
+    private fun waitFor(timeoutMs: Long, cond: () -> Boolean): Boolean {
+        val end = SystemClock.elapsedRealtime() + timeoutMs
+        while (SystemClock.elapsedRealtime() < end) {
+            if (cond()) return true
+            Thread.sleep(15)
+        }
+        return cond()
+    }
+
+    private fun progress(text: String?) = main.post { listener.onStackProgress(text) }
+
+    @Volatile private var stackBusy = false
+
+    private fun runStackSafe() {
+        try {
+            runStack()
+        } catch (e: OutOfMemoryError) {
+            main.post { listener.onError("Не хватило памяти для серии, уменьшите число кадров") }
+        } catch (e: Exception) {
+            Log.e(TAG, "stack", e)
+            main.post { listener.onError("Ошибка серии: ${e.message}") }
+        } finally {
+            progress(null)
+            bg?.post {
+                if (state == STATE_STACK) {
+                    afTriggered = true
+                    unlockAndResume()
+                }
+            }
+            stackBusy = false
+            main.post { listener.onShotSaved(null, null, null, null) }
+        }
+    }
+
+    private fun runStack() {
+        val info = current ?: return
+        val s = session ?: return
+        val reader = yuvReader ?: return
+        val size = activeOutput ?: return
+        val preset = settings.stackPreset
+        val tm = tonemapFor(info)
+        val total = preset.groups.sumOf { it.second }
+
+        // 1. Фокус
+        if (!isManualFocus() && info.hasAf && tapRegions == null) {
+            progress("Фокусировка...")
+            buildPreview()?.let {
+                it.set(CaptureRequest.CONTROL_AF_TRIGGER, CameraMetadata.CONTROL_AF_TRIGGER_START)
+                s.capture(it.build(), previewCallback, bg)
+            }
+            waitFor(1500) {
+                lastAfState == CameraMetadata.CONTROL_AF_STATE_FOCUSED_LOCKED ||
+                    lastAfState == CameraMetadata.CONTROL_AF_STATE_NOT_FOCUSED_LOCKED
+            }
+        }
+
+        // 2. Обработчик кадров
+        val merger = StackMerger(size.width, size.height, preset.deghost, tm == Tonemap.GAMMA22)
+        val processed = java.util.concurrent.atomic.AtomicInteger(0)
+        val failed = java.util.concurrent.atomic.AtomicInteger(0)
+        var procError: String? = null
+        reader.setOnImageAvailableListener({ r ->
+            val img = try { r.acquireNextImage() } catch (_: Exception) { null }
+            if (img != null) {
+                procExec.execute {
+                    try {
+                        if (procError == null) merger.addFrame(img)
+                    } catch (e: Throwable) {
+                        procError = e.message ?: e.toString()
+                    } finally {
+                        img.close()
+                        val done = processed.incrementAndGet()
+                        progress("Обработка $done/$total - не двигайте телефон")
+                    }
+                }
+            }
+        }, bg)
+
+        val cb = object : CameraCaptureSession.CaptureCallback() {
+            override fun onCaptureFailed(sess: CameraCaptureSession, request: CaptureRequest, failure: CaptureFailure) {
+                failed.incrementAndGet()
+            }
+        }
+
+        val expNs = if (isManualExposure()) resolveManualExposure().second else lastExp
+        main.post { listener.onCaptureStarted(expNs) }
+        progress("Съёмка серии: $total кадров - не двигайте телефон")
+
+        val useManual = manualConfirmed(info) && info.manualSensor
+        if (useManual) {
+            // Точные ISO/выдержка на каждый кадр - камера их слушается.
+            val base = if (isManualExposure()) resolveManualExposure().let { it.first.toDouble() * it.second }
+            else lastIso.toDouble() * lastExp * 2.0.pow(settings.ev * info.evStep.toDouble())
+            val reqs = ArrayList<CaptureRequest>()
+            for ((ev, count) in preset.groups) {
+                val m = splitExposure(info, base * 2.0.pow(ev), preset.maxExpNs)
+                repeat(count) { stackRequest(info, preset, tm, m, 0, false, true)?.let { reqs.add(it.build()) } }
+            }
+            s.stopRepeating()
+            s.captureBurst(reqs, cb, bg)
+        } else {
+            // Экспокоррекция + блокировка автоэкспозиции для каждой группы.
+            val step = info.evStep.toDouble()
+            for ((ev, count) in preset.groups) {
+                val comp = (settings.ev + Math.round(ev / step).toInt()).coerceIn(info.evRange.lower, info.evRange.upper)
+                stackRequest(info, preset, tm, null, comp, false, false)?.let { s.setRepeatingRequest(it.build(), previewCallback, bg) }
+                val f0 = frameCounter
+                waitFor(2500) {
+                    frameCounter - f0 >= 4 && lastComp == comp && (
+                        lastAeState == CameraMetadata.CONTROL_AE_STATE_CONVERGED ||
+                            lastAeState == CameraMetadata.CONTROL_AE_STATE_FLASH_REQUIRED ||
+                            lastAeState == CameraMetadata.CONTROL_AE_STATE_LOCKED)
+                }
+                stackRequest(info, preset, tm, null, comp, true, false)?.let { s.setRepeatingRequest(it.build(), previewCallback, bg) }
+                val f1 = frameCounter
+                waitFor(600) { frameCounter - f1 >= 3 }
+                val latch = java.util.concurrent.CountDownLatch(count)
+                val groupCb = object : CameraCaptureSession.CaptureCallback() {
+                    override fun onCaptureCompleted(sess: CameraCaptureSession, request: CaptureRequest, result: TotalCaptureResult) {
+                        latch.countDown()
+                    }
+                    override fun onCaptureFailed(sess: CameraCaptureSession, request: CaptureRequest, failure: CaptureFailure) {
+                        failed.incrementAndGet()
+                        latch.countDown()
+                    }
+                }
+                val reqs = (0 until count).mapNotNull { stackRequest(info, preset, tm, null, comp, true, true)?.build() }
+                s.captureBurst(reqs, groupCb, bg)
+                latch.await(20, TimeUnit.SECONDS)
+            }
+        }
+
+        // 3. Ждём обработку всех кадров
+        waitFor(total * 4000L + 15_000L) { processed.get() + failed.get() >= total || procError != null }
+        reader.setOnImageAvailableListener({ r -> try { r.acquireNextImage()?.close() } catch (_: Exception) {} }, bg)
+
+        // Камера свободна - возвращаем превью, пока сохраняем.
+        bg?.post {
+            afTriggered = true
+            unlockAndResume()
+        }
+
+        procError?.let { throw IllegalStateException(it) }
+        if (merger.frames == 0) throw IllegalStateException("не получено ни одного кадра")
+
+        progress("Сохранение (${merger.frames} кадров)...")
+        val white = merger.finish()
+        val orientation = jpegOrientation(info)
+        val name = "STACK_" + SimpleDateFormat("yyyyMMdd_HHmmss_SSS", Locale.US).format(Date())
+        val dngUri = writeToMediaStore("$name.dng", MIME_DNG) {
+            merger.writeDng(it, white, orientation, android.os.Build.MANUFACTURER, android.os.Build.MODEL)
+        }
+        var bmp: Bitmap? = merger.toBitmap(white, orientation)
+        val jpgUri = writeToMediaStore("$name.jpg", "image/jpeg") { bmp!!.compress(Bitmap.CompressFormat.JPEG, 95, it) }
+        val thumb = Bitmap.createScaledBitmap(bmp!!, 240, 240 * bmp.height / bmp.width, true)
+        bmp.recycle()
+        bmp = null
+        merger.release()
+        val hdr = if (white > 1.05f) ", запас по светам +%.1f EV".format(Locale.US, ln(white.toDouble()) / ln(2.0)) else ""
+        val msg = "Сохранено: DNG + JPEG из ${merger.frames} кадров$hdr"
+        Log.i(TAG, "stack saved: $dngUri, $jpgUri")
+        main.post { listener.onShotSaved(jpgUri, "image/jpeg", thumb, msg) }
+    }
+
     companion object {
         private const val TAG = "RawCamera"
         const val MIME_DNG = "image/x-adobe-dng"
@@ -799,6 +1176,7 @@ class CameraController(
         private const val STATE_PREVIEW = 0
         private const val STATE_WAITING = 1
         private const val STATE_CAPTURING = 2
+        private const val STATE_STACK = 3
 
         private const val PREVIEW_MAX_EXP = 66_000_000L // 1/15 с
         private const val CAPTURE_WAIT_TIMEOUT_MS = 2500L

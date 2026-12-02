@@ -21,6 +21,7 @@
             android:paddingEnd="4dp">
 
             <TextView android:id="@+id/btnFormat" style="@style/Chip" android:textColor="@color/accent" />
+            <TextView android:id="@+id/btnStack" style="@style/Chip" android:textColor="@color/accent" android:visibility="gone" />
             <TextView android:id="@+id/btnFlash" style="@style/Chip" />
             <TextView android:id="@+id/btnTimer" style="@style/Chip" />
             <TextView android:id="@+id/btnGrid" style="@style/Chip" />

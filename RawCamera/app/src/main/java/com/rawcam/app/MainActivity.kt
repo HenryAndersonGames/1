@@ -46,6 +46,7 @@ class MainActivity : Activity(), CameraController.Listener {
     private lateinit var txtCountdown: TextView
     private lateinit var btnFormat: TextView
     private lateinit var btnFlash: TextView
+    private lateinit var btnStack: TextView
     private lateinit var btnTimer: TextView
     private lateinit var btnGrid: TextView
     private lateinit var sliderPanel: LinearLayout
@@ -74,6 +75,7 @@ class MainActivity : Activity(), CameraController.Listener {
     /** Формат, выбранный пользователем (может временно заменяться на JPEG). */
     private var userFormat = PhotoFormat.RAW_JPEG
     private var timerSeconds = 0
+    private var rawHintShown = false
     private var countdownLeft = 0
     private var busy = false
     private var lastUri: Uri? = null
@@ -108,6 +110,7 @@ class MainActivity : Activity(), CameraController.Listener {
         txtCountdown = requireViewById<TextView>(R.id.txtCountdown)
         btnFormat = requireViewById<TextView>(R.id.btnFormat)
         btnFlash = requireViewById<TextView>(R.id.btnFlash)
+        btnStack = requireViewById<TextView>(R.id.btnStack)
         btnTimer = requireViewById<TextView>(R.id.btnTimer)
         btnGrid = requireViewById<TextView>(R.id.btnGrid)
         sliderPanel = requireViewById<LinearLayout>(R.id.sliderPanel)
@@ -186,6 +189,7 @@ class MainActivity : Activity(), CameraController.Listener {
         s.format = userFormat
         s.flash = FlashMode.entries.getOrElse(prefs.getInt("flash", 0)) { FlashMode.OFF }
         s.proMode = prefs.getBoolean("pro", false)
+        s.stackPreset = StackPreset.entries.getOrElse(prefs.getInt("stackPreset", 0)) { StackPreset.HDR }
         timerSeconds = prefs.getInt("timer", 0)
         controller.preferredId = prefs.getString("camera", null)
         overlay.gridEnabled = prefs.getBoolean("grid", true)
@@ -197,6 +201,7 @@ class MainActivity : Activity(), CameraController.Listener {
             .putInt("userFormat", userFormat.ordinal)
             .putInt("flash", s.flash.ordinal)
             .putBoolean("pro", s.proMode)
+            .putInt("stackPreset", s.stackPreset.ordinal)
             .putInt("timer", timerSeconds)
             .putBoolean("grid", overlay.gridEnabled)
             .putString("camera", controller.current?.id)
@@ -222,17 +227,28 @@ class MainActivity : Activity(), CameraController.Listener {
 
     private fun setupListeners() {
         btnFormat.setOnClickListener {
-            val info = controller.current
+            val info = controller.current ?: return@setOnClickListener
             val s = controller.settings
-            val next = PhotoFormat.entries[(s.format.ordinal + 1) % PhotoFormat.entries.size]
-            if (next != PhotoFormat.JPEG && !controller.rawActive) {
-                s.format = PhotoFormat.JPEG
-                toast(if (info?.rawSupported == true) "RAW недоступен в этой конфигурации" else "Эта камера не отдаёт RAW")
-            } else {
-                s.format = next
-                userFormat = next
-            }
+            val allowed = ArrayList<PhotoFormat>()
+            if (info.rawSupported) allowed.addAll(listOf(PhotoFormat.RAW_JPEG, PhotoFormat.RAW))
+            allowed.add(PhotoFormat.JPEG)
+            if (info.yuvSizes.isNotEmpty()) allowed.add(PhotoFormat.STACK)
+            val next = allowed[(allowed.indexOf(s.format) + 1) % allowed.size]
+            val wasStack = s.format == PhotoFormat.STACK
+            s.format = next
+            userFormat = next
             refreshTopBar()
+            if (next == PhotoFormat.STACK && !info.rawSupported) {
+                toast("Программный RAW: серия кадров складывается в 16-битный DNG")
+            }
+            if (wasStack != (next == PhotoFormat.STACK)) controller.reopen()
+        }
+        btnStack.setOnClickListener {
+            val s = controller.settings
+            s.stackPreset = StackPreset.entries[(s.stackPreset.ordinal + 1) % StackPreset.entries.size]
+            refreshTopBar()
+            val p = s.stackPreset
+            toast(p.title + ": " + p.groups.sumOf { it.second } + " кадров")
         }
         btnFlash.setOnClickListener {
             val s = controller.settings
@@ -322,6 +338,8 @@ class MainActivity : Activity(), CameraController.Listener {
     private fun refreshTopBar() {
         val s = controller.settings
         btnFormat.text = s.format.title
+        btnStack.visibility = if (s.format == PhotoFormat.STACK) View.VISIBLE else View.GONE
+        btnStack.text = "Серия: " + s.stackPreset.title
         btnFlash.text = s.flash.title
         btnTimer.text = if (timerSeconds == 0) "Таймер: выкл" else "Таймер: ${timerSeconds}с"
         btnGrid.text = if (overlay.gridEnabled) "Сетка: вкл" else "Сетка: выкл"
@@ -332,9 +350,9 @@ class MainActivity : Activity(), CameraController.Listener {
         val s = controller.settings
         for ((p, tv) in paramViews) {
             val (value, auto) = when (p) {
-                Param.ISO -> if (!info.manualSensor) "-" to true
+                Param.ISO -> if (!controller.manualExposureUsable(info)) "-" to true
                     else if (s.isoAuto) autoIsoText() to true else s.iso.toString() to false
-                Param.SHUTTER -> if (!info.manualSensor) "-" to true
+                Param.SHUTTER -> if (!controller.manualExposureUsable(info)) "-" to true
                     else if (s.shutterAuto) autoShutterText() to true else Values.shutterText(s.exposureNs) to false
                 Param.FOCUS -> if (!info.manualFocus) "-" to true
                     else if (s.focusAuto) (liveFocus?.let { Values.focusText(it) } ?: "AF") to true
@@ -366,7 +384,7 @@ class MainActivity : Activity(), CameraController.Listener {
     private fun onParamClick(p: Param) {
         val info = controller.current ?: return
         val unsupported = when (p) {
-            Param.ISO, Param.SHUTTER -> !info.manualSensor
+            Param.ISO, Param.SHUTTER -> !controller.manualExposureUsable(info)
             Param.FOCUS -> !info.manualFocus
             Param.EV -> info.evRange.lower == info.evRange.upper
             Param.WB -> false
@@ -507,7 +525,7 @@ class MainActivity : Activity(), CameraController.Listener {
         btnShutter.isEnabled = false
         controller.takePicture()
         // Страховка: если камера не ответила, разблокируем кнопку.
-        main.postDelayed(unlockShutter, 8000)
+        main.postDelayed(unlockShutter, if (controller.settings.format == PhotoFormat.STACK) 180_000L else 8000L)
     }
 
     private val unlockShutter = Runnable {
@@ -523,12 +541,22 @@ class MainActivity : Activity(), CameraController.Listener {
         shutterValues = Values.shutterList(info)
         awbValues = Values.awbList(info)
         btnLens.text = info.shortLabel
+        btnLens.text = if (controller.settings.zoomRatio != 1f) Values.zoomText(controller.settings.zoomRatio) else info.shortLabel
         val s = controller.settings
-        if (rawActive) {
+        if (controller.stackActive) {
+            s.format = PhotoFormat.STACK
+        } else if (userFormat == PhotoFormat.STACK) {
+            // Хотели серию, но сейчас обычная сессия - переключаемся.
+            s.format = PhotoFormat.STACK
+            controller.reopen()
+        } else if (rawActive) {
             s.format = userFormat
         } else if (userFormat != PhotoFormat.JPEG) {
             s.format = PhotoFormat.JPEG
-            toast(if (info.rawSupported) "RAW не запустился, снимаю в JPEG" else "Этот объектив не отдаёт RAW, снимаю в JPEG")
+            if (!rawHintShown) {
+                rawHintShown = true
+                toast("Аппаратного RAW нет. Нажмите на формат и выберите «Прогр. RAW»")
+            }
         }
         if (!info.hasFlash) s.flash = FlashMode.OFF
         refreshTopBar()
@@ -577,6 +605,25 @@ class MainActivity : Activity(), CameraController.Listener {
         overlay.ringResult(success)
     }
 
+    override fun onStackProgress(text: String?) {
+        if (text == null) {
+            if (countdownLeft == 0) txtCountdown.visibility = View.GONE
+            return
+        }
+        txtCountdown.visibility = View.VISIBLE
+        txtCountdown.textSize = 22f
+        txtCountdown.gravity = Gravity.CENTER
+        txtCountdown.text = text
+    }
+
+    override fun onManualRejected() {
+        toast("Телефон не выполняет ручные ISO и выдержку. Работают авто, экспокоррекция и серии")
+        controller.settings.isoAuto = true
+        controller.settings.shutterAuto = true
+        if (activeParam == Param.ISO || activeParam == Param.SHUTTER) closeSlider()
+        refreshParams()
+    }
+
     override fun onError(message: String) {
         toast(message)
         main.removeCallbacks(unlockShutter)
@@ -588,15 +635,38 @@ class MainActivity : Activity(), CameraController.Listener {
     private fun chooseLens() {
         val list = controller.cameras
         if (list.isEmpty()) return
-        val currentId = controller.current?.id
-        val names = list.map { (if (it.id == currentId) "• " else "") + it.label }.toTypedArray()
+        // Варианты: каждая камера + зум (меньше 1x - широкоугольный модуль, если телефон его так отдаёт).
+        val options = ArrayList<Pair<CameraInfo, Float>>()
+        for (c in list) {
+            val zr = c.zoomRange
+            if (zr != null && zr.lower < 0.95f) options.add(c to zr.lower)
+            options.add(c to 1f)
+            if (zr != null && zr.upper >= 2f) options.add(c to 2f)
+        }
+        val cur = controller.current
+        val curZoom = controller.settings.zoomRatio
+        val names = options.map { (c, z) ->
+            val mark = if (c.id == cur?.id && z == curZoom) "• " else ""
+            val zoom = when {
+                z < 1f -> "  ширик " + Values.zoomText(z)
+                z > 1f -> "  зум " + Values.zoomText(z)
+                else -> ""
+            }
+            mark + c.label + zoom
+        }.toTypedArray()
         AlertDialog.Builder(this)
             .setTitle("Объектив")
             .setItems(names) { _, which ->
-                val info = list[which]
-                if (info.id != currentId) {
+                val (info, zoom) = options[which]
+                if (info.id != cur?.id || zoom != curZoom) {
                     closeSlider()
-                    controller.switchTo(info)
+                    if (info.id == cur?.id) {
+                        controller.settings.zoomRatio = zoom
+                        btnLens.text = if (zoom != 1f) Values.zoomText(zoom) else info.shortLabel
+                        controller.updatePreview()
+                    } else {
+                        controller.switchTo(info, zoom)
+                    }
                 }
             }
             .show()
@@ -624,7 +694,14 @@ class MainActivity : Activity(), CameraController.Listener {
         sb.appendLine("Уровень Camera2: ${info.hardwareLevelName()}")
         sb.appendLine("RAW (DNG): ${if (controller.rawActive) "да, ${info.rawSize?.width}x${info.rawSize?.height}" else "нет"}")
         sb.appendLine("JPEG: ${info.jpegSize?.width}x${info.jpegSize?.height}")
-        sb.appendLine("Ручная экспозиция: ${yesNo(info.manualSensor)}")
+        sb.appendLine("Ручная экспозиция: " + when {
+            info.manualSensorOfficial -> "да"
+            controller.manualConfirmed(info) -> "да (работает без официального флага)"
+            controller.manualExposureUsable(info) -> "не заявлена, пробуем (проверится в режиме ПРО)"
+            else -> "нет (телефон игнорирует)"
+        })
+        sb.appendLine("Размер кадра сейчас: ${controller.activeOutput ?: "-"}")
+        info.zoomRange?.let { sb.appendLine("Зум: ${it.lower}x - ${it.upper}x") }
         sb.appendLine("Ручной фокус: ${yesNo(info.manualFocus)}")
         sb.appendLine("ISO: ${info.isoRange.lower}-${info.isoRange.upper}")
         sb.appendLine("Выдержка: ${Values.shutterText(info.expRange.lower)} - ${Values.shutterText(info.expRange.upper)}")
