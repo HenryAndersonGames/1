@@ -1240,7 +1240,7 @@ class CameraController(
 
         val hdr = if (white > 1.05f) ", света +%.1f EV".format(Locale.US, ln(white.toDouble()) / ln(2.0)) else ""
         val dropped = if (merger.blurry + merger.unaligned > 0) ", отброшено: ${merger.blurry} смазанных, ${merger.unaligned} не выровнялось" else ""
-        val msg = "Готово: ${merger.frames} кадров по ${Values.shutterText(expForUi)}$hdr$dropped\n" +
+        val msg = "$name (поворот $orientation°)\n" + "Готово: ${merger.frames} кадров по ${Values.shutterText(expForUi)}$hdr$dropped\n" +
             "съёмка %.1f с, обработка %.1f с, сохранение %.1f с".format(
                 Locale.US, (tCapture - t0) / 1000.0, (tProc - tCapture) / 1000.0, (tSave - tProc) / 1000.0,
             )
@@ -1372,7 +1372,7 @@ class CameraController(
             dev.writeDng(it, white, orientation, android.os.Build.MANUFACTURER, android.os.Build.MODEL, gainEv)
         }
         dev.release()
-        val msg = "Выдержка ${preset.durationSec} с: сложено $nFrames кадров по ${Values.shutterText(expUsed)}, ISO $isoUsed" +
+        val msg = "$name (поворот $orientation°)\n" + "Выдержка ${preset.durationSec} с: сложено $nFrames кадров по ${Values.shutterText(expUsed)}, ISO $isoUsed" +
             (if (steady) " (штатив)" else " (с рук)") +
             (if (gainEv > 0.05f) ", осветлено +%.1f EV".format(Locale.US, gainEv) else "") +
             "\nотброшено: $nBlurry смазанных, $nSkipped не выровнялось; кадр после обрезки: $kept%"
