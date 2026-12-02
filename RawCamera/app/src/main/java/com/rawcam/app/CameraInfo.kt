@@ -24,10 +24,16 @@ class CameraInfo(val id: String, val ch: CameraCharacteristics) {
     private val map = ch.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP)
 
     val jpegSize: Size? = map?.getOutputSizes(ImageFormat.JPEG)?.maxByOrNull { it.width.toLong() * it.height }
-    val rawSize: Size? = map?.getOutputSizes(ImageFormat.RAW_SENSOR)?.maxByOrNull { it.width.toLong() * it.height }
+    val rawSize: Size? = (
+        (map?.getOutputSizes(ImageFormat.RAW_SENSOR) ?: emptyArray()) +
+            (map?.getHighResolutionOutputSizes(ImageFormat.RAW_SENSOR) ?: emptyArray())
+        ).maxByOrNull { it.width.toLong() * it.height }
 
-    val rawSupported: Boolean =
-        CameraMetadata.REQUEST_AVAILABLE_CAPABILITIES_RAW in caps && rawSize != null
+    /** Камера официально заявляет RAW. */
+    val rawCapability: Boolean = CameraMetadata.REQUEST_AVAILABLE_CAPABILITIES_RAW in caps
+
+    /** Пробуем RAW, если есть хоть какой-то RAW-поток (некоторые Samsung не ставят флаг). */
+    val rawSupported: Boolean = rawSize != null
     val manualSensor: Boolean = CameraMetadata.REQUEST_AVAILABLE_CAPABILITIES_MANUAL_SENSOR in caps
 
     val minFocus: Float = ch.get(CameraCharacteristics.LENS_INFO_MINIMUM_FOCUS_DISTANCE) ?: 0f
@@ -111,6 +117,43 @@ class CameraInfo(val id: String, val ch: CameraCharacteristics) {
     }
 
     companion object {
+        /** Подробная сводка по всем камерам телефона - для диагностики RAW. */
+        fun diagnostics(manager: CameraManager): String {
+            val sb = StringBuilder()
+            sb.appendLine("${android.os.Build.MANUFACTURER} ${android.os.Build.MODEL}, Android ${android.os.Build.VERSION.RELEASE}")
+            val official = try { manager.cameraIdList.toList() } catch (_: Exception) { emptyList() }
+            sb.appendLine("Официальный список: ${official.joinToString()}")
+            val ids = LinkedHashSet<String>(official)
+            for (i in 0..31) ids.add(i.toString())
+            for (id in ids.toList()) {
+                try { ids.addAll(manager.getCameraCharacteristics(id).physicalCameraIds) } catch (_: Exception) {}
+            }
+            for (id in ids) {
+                val ch = try { manager.getCameraCharacteristics(id) } catch (_: Exception) { continue }
+                val c = CameraInfo(id, ch)
+                val m = ch.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP)
+                val rawStd = m?.getOutputSizes(ImageFormat.RAW_SENSOR)?.maxByOrNull { it.width.toLong() * it.height }
+                val rawHi = m?.getHighResolutionOutputSizes(ImageFormat.RAW_SENSOR)?.maxByOrNull { it.width.toLong() * it.height }
+                val raw10 = m?.getOutputSizes(ImageFormat.RAW10)?.isNotEmpty() == true
+                val rawMax = if (android.os.Build.VERSION.SDK_INT >= 31) {
+                    ch.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP_MAXIMUM_RESOLUTION)
+                        ?.getOutputSizes(ImageFormat.RAW_SENSOR)?.maxByOrNull { it.width.toLong() * it.height }
+                } else null
+                val facing = when (c.facing) {
+                    CameraMetadata.LENS_FACING_FRONT -> "фронт"
+                    CameraMetadata.LENS_FACING_BACK -> "задняя"
+                    else -> "внешняя"
+                }
+                sb.appendLine()
+                sb.appendLine("id $id: $facing ${c.equivFocal}мм, ${c.hardwareLevelName()}" +
+                    (if (id in official) "" else ", скрытая"))
+                sb.appendLine("  RAW флаг: ${if (c.rawCapability) "да" else "нет"}, RAW: ${rawStd ?: "-"}, hi-res: ${rawHi ?: "-"}, max-res: ${rawMax ?: "-"}, RAW10: ${if (raw10) "да" else "нет"}")
+                sb.appendLine("  ручной режим: ${if (c.manualSensor) "да" else "нет"}, JPEG: ${c.jpegSize ?: "-"}")
+                if (ch.physicalCameraIds.isNotEmpty()) sb.appendLine("  физические модули: ${ch.physicalCameraIds.joinToString()}")
+            }
+            return sb.toString()
+        }
+
         /**
          * Список камер. Кроме официального списка пробуем id 0..15: на многих Samsung
          * так находятся дополнительные объективы (широкоугольный, теле).
@@ -118,7 +161,11 @@ class CameraInfo(val id: String, val ch: CameraCharacteristics) {
         fun enumerate(manager: CameraManager): List<CameraInfo> {
             val ids = LinkedHashSet<String>()
             try { ids.addAll(manager.cameraIdList) } catch (_: Exception) {}
-            for (i in 0..15) ids.add(i.toString())
+            for (i in 0..31) ids.add(i.toString())
+            // Физические модули логических камер (у некоторых RAW есть только у них).
+            for (id in ids.toList()) {
+                try { ids.addAll(manager.getCameraCharacteristics(id).physicalCameraIds) } catch (_: Exception) {}
+            }
             val all = ids.mapNotNull { id ->
                 try { CameraInfo(id, manager.getCameraCharacteristics(id)).takeIf { it.usable } } catch (_: Exception) { null }
             }

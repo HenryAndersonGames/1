@@ -17,6 +17,7 @@ import android.view.Gravity
 import android.view.KeyEvent
 import android.view.OrientationEventListener
 import android.view.View
+import android.view.WindowInsets
 import android.view.WindowManager
 import android.widget.ImageView
 import android.widget.LinearLayout
@@ -70,6 +71,8 @@ class MainActivity : Activity(), CameraController.Listener {
     private var liveExp = 0L
     private var liveFocus: Float? = null
 
+    /** Формат, выбранный пользователем (может временно заменяться на JPEG). */
+    private var userFormat = PhotoFormat.RAW_JPEG
     private var timerSeconds = 0
     private var countdownLeft = 0
     private var busy = false
@@ -85,6 +88,18 @@ class MainActivity : Activity(), CameraController.Listener {
         super.onCreate(savedInstanceState)
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         setContentView(R.layout.activity_main)
+        // Отступы под строку состояния и навигацию (Android 15 рисует приложение под ними).
+        requireViewById<View>(R.id.root).setOnApplyWindowInsetsListener { v, insets ->
+            if (android.os.Build.VERSION.SDK_INT >= 30) {
+                val bars = insets.getInsets(WindowInsets.Type.systemBars() or WindowInsets.Type.displayCutout())
+                v.setPadding(bars.left, bars.top, bars.right, bars.bottom)
+            } else {
+                @Suppress("DEPRECATION")
+                v.setPadding(insets.systemWindowInsetLeft, insets.systemWindowInsetTop,
+                    insets.systemWindowInsetRight, insets.systemWindowInsetBottom)
+            }
+            insets
+        }
         prefs = getSharedPreferences("settings", MODE_PRIVATE)
 
         textureView = requireViewById<AutoFitTextureView>(R.id.texture)
@@ -167,7 +182,8 @@ class MainActivity : Activity(), CameraController.Listener {
 
     private fun loadPrefs() {
         val s = controller.settings
-        s.format = PhotoFormat.entries.getOrElse(prefs.getInt("format", 0)) { PhotoFormat.RAW_JPEG }
+        userFormat = PhotoFormat.entries.getOrElse(prefs.getInt("userFormat", 0)) { PhotoFormat.RAW_JPEG }
+        s.format = userFormat
         s.flash = FlashMode.entries.getOrElse(prefs.getInt("flash", 0)) { FlashMode.OFF }
         s.proMode = prefs.getBoolean("pro", false)
         timerSeconds = prefs.getInt("timer", 0)
@@ -178,7 +194,7 @@ class MainActivity : Activity(), CameraController.Listener {
     private fun savePrefs() {
         val s = controller.settings
         prefs.edit()
-            .putInt("format", s.format.ordinal)
+            .putInt("userFormat", userFormat.ordinal)
             .putInt("flash", s.flash.ordinal)
             .putBoolean("pro", s.proMode)
             .putInt("timer", timerSeconds)
@@ -214,6 +230,7 @@ class MainActivity : Activity(), CameraController.Listener {
                 toast(if (info?.rawSupported == true) "RAW недоступен в этой конфигурации" else "Эта камера не отдаёт RAW")
             } else {
                 s.format = next
+                userFormat = next
             }
             refreshTopBar()
         }
@@ -507,9 +524,11 @@ class MainActivity : Activity(), CameraController.Listener {
         awbValues = Values.awbList(info)
         btnLens.text = info.shortLabel
         val s = controller.settings
-        if (!rawActive && s.format != PhotoFormat.JPEG) {
+        if (rawActive) {
+            s.format = userFormat
+        } else if (userFormat != PhotoFormat.JPEG) {
             s.format = PhotoFormat.JPEG
-            toast(if (info.rawSupported) "RAW недоступен, снимаю в JPEG" else "Эта камера не отдаёт RAW, снимаю в JPEG")
+            toast(if (info.rawSupported) "RAW не запустился, снимаю в JPEG" else "Этот объектив не отдаёт RAW, снимаю в JPEG")
         }
         if (!info.hasFlash) s.flash = FlashMode.OFF
         refreshTopBar()
@@ -603,7 +622,7 @@ class MainActivity : Activity(), CameraController.Listener {
         val sb = StringBuilder()
         sb.appendLine("Камера: ${info.label}")
         sb.appendLine("Уровень Camera2: ${info.hardwareLevelName()}")
-        sb.appendLine("RAW (DNG): ${if (info.rawSupported) "да, ${info.rawSize?.width}x${info.rawSize?.height}" else "нет"}")
+        sb.appendLine("RAW (DNG): ${if (controller.rawActive) "да, ${info.rawSize?.width}x${info.rawSize?.height}" else "нет"}")
         sb.appendLine("JPEG: ${info.jpegSize?.width}x${info.jpegSize?.height}")
         sb.appendLine("Ручная экспозиция: ${yesNo(info.manualSensor)}")
         sb.appendLine("Ручной фокус: ${yesNo(info.manualFocus)}")
@@ -625,6 +644,21 @@ class MainActivity : Activity(), CameraController.Listener {
             .setTitle("Возможности камеры")
             .setMessage(sb.toString())
             .setPositiveButton("OK", null)
+            .setNeutralButton("Все камеры") { _, _ -> showDiagnostics() }
+            .show()
+    }
+
+    private fun showDiagnostics() {
+        val text = CameraInfo.diagnostics(controller.manager)
+        AlertDialog.Builder(this)
+            .setTitle("Все камеры телефона")
+            .setMessage(text)
+            .setPositiveButton("OK", null)
+            .setNeutralButton("Копировать") { _, _ ->
+                val cm = getSystemService(android.content.ClipboardManager::class.java)
+                cm?.setPrimaryClip(android.content.ClipData.newPlainText("cameras", text))
+                toast("Скопировано")
+            }
             .show()
     }
 
