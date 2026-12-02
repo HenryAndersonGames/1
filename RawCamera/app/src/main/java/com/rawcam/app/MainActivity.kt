@@ -44,6 +44,7 @@ class MainActivity : Activity(), CameraController.Listener {
     private lateinit var overlay: OverlayView
     private lateinit var txtReadout: TextView
     private lateinit var txtCountdown: TextView
+    private lateinit var txtStatus: TextView
     private lateinit var btnFormat: TextView
     private lateinit var btnFlash: TextView
     private lateinit var btnStack: TextView
@@ -108,6 +109,7 @@ class MainActivity : Activity(), CameraController.Listener {
         overlay = requireViewById<OverlayView>(R.id.overlay)
         txtReadout = requireViewById<TextView>(R.id.txtReadout)
         txtCountdown = requireViewById<TextView>(R.id.txtCountdown)
+        txtStatus = requireViewById<TextView>(R.id.txtStatus)
         btnFormat = requireViewById<TextView>(R.id.btnFormat)
         btnFlash = requireViewById<TextView>(R.id.btnFlash)
         btnStack = requireViewById<TextView>(R.id.btnStack)
@@ -248,7 +250,8 @@ class MainActivity : Activity(), CameraController.Listener {
             s.stackPreset = StackPreset.entries[(s.stackPreset.ordinal + 1) % StackPreset.entries.size]
             refreshTopBar()
             val p = s.stackPreset
-            toast(p.title + ": " + p.groups.sumOf { it.second } + " кадров")
+            val extra = if (p.adaptive) " + доп. кадры для светов/теней, если нужны" else ""
+            toast(p.title + ": " + p.frames + " кадров" + extra)
         }
         btnFlash.setOnClickListener {
             val s = controller.settings
@@ -598,14 +601,20 @@ class MainActivity : Activity(), CameraController.Listener {
             if (thumb != null) imgThumb.setImageBitmap(thumb)
             else imgThumb.setImageDrawable(null)
         }
-        if (message != null) toast(message)
+        txtStatus.visibility = View.GONE
+        if (message != null) Toast.makeText(this, message, Toast.LENGTH_LONG).show()
     }
 
     override fun onFocusResult(success: Boolean) {
         overlay.ringResult(success)
     }
 
-    override fun onStackProgress(text: String?) {
+    override fun onStackProgress(text: String?, center: Boolean) {
+        if (!center) {
+            txtStatus.visibility = if (text == null) View.GONE else View.VISIBLE
+            txtStatus.text = text
+            return
+        }
         if (text == null) {
             if (countdownLeft == 0) txtCountdown.visibility = View.GONE
             return

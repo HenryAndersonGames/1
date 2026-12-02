@@ -14,20 +14,24 @@ enum class PhotoFormat(val title: String) {
 }
 
 /**
- * Режимы программного RAW: группы кадров (поправка экспозиции в ступенях, число кадров).
- * Первая группа - опорная.
+ * Режимы программного RAW.
+ * frames - кадров с рук, steadyFrames - со штатива; выдержка ограничивается по-разному.
+ * adaptive - по первому кадру решаем, нужны ли тёмные/светлые кадры (HDR).
  */
 enum class StackPreset(
     val title: String,
-    val groups: List<Pair<Double, Int>>,
+    val frames: Int,
+    val steadyFrames: Int,
     val deghost: Boolean,
-    val slowFps: Boolean,
-    val maxExpNs: Long,
+    val night: Boolean,
+    val adaptive: Boolean,
+    val handheldMaxExpNs: Long,
+    val steadyMaxExpNs: Long,
 ) {
-    HDR("HDR", listOf(0.0 to 3, -2.0 to 2, 1.0 to 2), true, false, 50_000_000L),
-    CLEAN("Без шума", listOf(0.0 to 8), true, false, 50_000_000L),
-    NIGHT("Ночь", listOf(0.0 to 10, -1.5 to 2), true, true, 125_000_000L),
-    LONG("Длинная выдержка", listOf(0.0 to 24), false, true, 125_000_000L),
+    HDR("HDR", 3, 3, true, false, true, 33_000_000L, 250_000_000L),
+    CLEAN("Без шума", 6, 6, true, false, false, 33_000_000L, 250_000_000L),
+    NIGHT("Ночь", 6, 4, true, true, true, 100_000_000L, 1_000_000_000L),
+    LONG("Длинная выдержка", 16, 16, false, true, false, 66_000_000L, 1_000_000_000L),
 }
 
 enum class FlashMode(val title: String) {

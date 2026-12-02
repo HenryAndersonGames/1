@@ -10,14 +10,83 @@ import java.util.concurrent.Callable
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
 import kotlin.math.abs
+import kotlin.math.exp
 import kotlin.math.ln
 import kotlin.math.max
 import kotlin.math.min
 import kotlin.math.pow
 import kotlin.math.roundToInt
 
+/** Копия YUV-кадра в памяти: камера освобождает буфер сразу, обработка идёт позже. */
+class Frame(val width: Int, val height: Int, val y: ByteArray, val u: ByteArray, val v: ByteArray) {
+
+    /** Доля пересвеченных и очень тёмных пикселей (по яркости Y). */
+    fun stats(): FloatArray {
+        var clip = 0
+        var dark = 0
+        var cnt = 0
+        var i = 0
+        val step = max(1, y.size / 300_000)
+        while (i < y.size) {
+            val v = y[i].toInt() and 0xFF
+            if (v >= 250) clip++
+            if (v < 20) dark++
+            cnt++
+            i += step
+        }
+        return floatArrayOf(clip / cnt.toFloat(), dark / cnt.toFloat())
+    }
+
+    companion object {
+        fun bytesFor(w: Int, h: Int): Long = w.toLong() * h + 2L * (w / 2) * (h / 2)
+
+        fun from(image: Image): Frame {
+            val w = image.width
+            val h = image.height
+            val cw = w / 2
+            val ch = h / 2
+            val y = ByteArray(w * h)
+            val u = ByteArray(cw * ch)
+            val v = ByteArray(cw * ch)
+            val p = image.planes
+            copyPlane(p[0].buffer, p[0].rowStride, p[0].pixelStride, w, h, y)
+            copyPlane(p[1].buffer, p[1].rowStride, p[1].pixelStride, cw, ch, u)
+            copyPlane(p[2].buffer, p[2].rowStride, p[2].pixelStride, cw, ch, v)
+            return Frame(w, h, y, u, v)
+        }
+
+        private fun copyPlane(buf: ByteBuffer, rowStride: Int, pixelStride: Int, w: Int, h: Int, out: ByteArray) {
+            val b = buf.duplicate()
+            if (pixelStride == 1) {
+                for (yy in 0 until h) {
+                    b.position(yy * rowStride)
+                    b.get(out, yy * w, min(w, b.limit() - yy * rowStride))
+                }
+                return
+            }
+            val rowLen = (w - 1) * pixelStride + 1
+            val row = ByteArray(rowLen)
+            for (yy in 0 until h) {
+                val start = yy * rowStride
+                val len = min(rowLen, b.limit() - start)
+                if (len <= 0) break
+                b.position(start)
+                b.get(row, 0, len)
+                val o = yy * w
+                var x = 0
+                var i = 0
+                while (x < w && i < len) {
+                    out[o + x] = row[i]
+                    x++
+                    i += pixelStride
+                }
+            }
+        }
+    }
+}
+
 /**
- * «Программный RAW»: складывает серию YUV-кадров (с одной или разной экспозицией)
+ * «Программный RAW»: складывает серию кадров (с одной или разной экспозицией)
  * в одно линейное изображение с плавающей точкой.
  *
  * - выравнивание кадров (сдвиг) методом медианных битовых карт - не зависит от экспозиции;
@@ -35,24 +104,29 @@ class StackMerger(
     private val cw = width / 2
     private val ch = height / 2
 
-    /** Сумма взвешенной линейной яркости RGB, после finish() - итоговые значения. */
+    /** Взвешенная сумма линейного RGB, после finish() - итоговые значения. */
     private val acc = FloatArray(n * 3)
-    private val wsum = FloatArray(n)
+    private var wsum: FloatArray? = FloatArray(n)
 
-    private val refY = ByteArray(n)
+    private var refY: ByteArray? = null
     private var refPyramid: List<Level>? = null
-    private var hasRef = false
 
-    // Буферы текущего кадра
-    private val fy = ByteArray(n)
-    private val fu = ByteArray(cw * ch)
-    private val fv = ByteArray(cw * ch)
+    // Текущий кадр
+    private var fy = ByteArray(0)
+    private var fu = ByteArray(0)
+    private var fv = ByteArray(0)
 
     var frames = 0
         private set
+    var lastShift = 0 to 0
+        private set
+    var lastExposure = 1f
+        private set
 
     private val threads = max(2, min(8, Runtime.getRuntime().availableProcessors()))
-    private val pool: ExecutorService = Executors.newFixedThreadPool(threads)
+    private val pool: ExecutorService = Executors.newFixedThreadPool(threads) { r ->
+        Thread(r, "stack-merge").apply { isDaemon = true; priority = Thread.NORM_PRIORITY - 1 }
+    }
 
     /** Перевод 8-битного значения (в гамме) в линейное 0..1. */
     private val lin = FloatArray(256) { i ->
@@ -65,39 +139,17 @@ class StackMerger(
 
     // ---------- Добавление кадра ----------
 
-    fun addFrame(image: Image) {
-        copyPlanes(image)
-        addCurrent()
-    }
-
-    /** Для проверки без камеры: кадр из готовых плоскостей Y, U, V. */
-    fun addFrame(y: ByteArray, u: ByteArray, v: ByteArray) {
-        System.arraycopy(y, 0, fy, 0, n)
-        System.arraycopy(u, 0, fu, 0, fu.size)
-        System.arraycopy(v, 0, fv, 0, fv.size)
-        addCurrent()
-    }
-
-    /** Последний найденный сдвиг (для отладки). */
-    var lastShift = 0 to 0
-        private set
-    var lastExposure = 1f
-        private set
-
-    /** Итоговое значение пикселя (после finish). */
-    fun pixel(x: Int, y: Int): FloatArray {
-        val k = (y * width + x) * 3
-        return floatArrayOf(acc[k], acc[k + 1], acc[k + 2])
-    }
-
-    private fun addCurrent() {
-        if (!hasRef) {
-            System.arraycopy(fy, 0, refY, 0, n)
-            refPyramid = buildPyramid(refY)
+    fun add(frame: Frame) {
+        require(frame.width == width && frame.height == height) { "размер кадра изменился" }
+        fy = frame.y
+        fu = frame.u
+        fv = frame.v
+        if (refY == null) {
+            refY = frame.y
+            refPyramid = buildPyramid(frame.y)
             accumulate(0, 0, 1f, isRef = true)
-            hasRef = true
         } else {
-            val (dx, dy) = align(buildPyramid(fy))
+            val (dx, dy) = align(buildPyramid(frame.y))
             val e = relativeExposure(dx, dy)
             lastShift = dx to dy
             lastExposure = e
@@ -106,38 +158,13 @@ class StackMerger(
         frames++
     }
 
-    private fun copyPlanes(image: Image) {
-        val planes = image.planes
-        val yp = planes[0]
-        copyPlane(yp.buffer, yp.rowStride, yp.pixelStride, width, height, fy)
-        copyPlane(planes[1].buffer, planes[1].rowStride, planes[1].pixelStride, cw, ch, fu)
-        copyPlane(planes[2].buffer, planes[2].rowStride, planes[2].pixelStride, cw, ch, fv)
-    }
+    /** Для проверки без камеры. */
+    fun addFrame(y: ByteArray, u: ByteArray, v: ByteArray) = add(Frame(width, height, y, u, v))
 
-    private fun copyPlane(buf: ByteBuffer, rowStride: Int, pixelStride: Int, w: Int, h: Int, out: ByteArray) {
-        val b = buf.duplicate()
-        if (pixelStride == 1) {
-            for (y in 0 until h) {
-                b.position(y * rowStride)
-                b.get(out, y * w, w)
-            }
-        } else {
-            val rowLen = (w - 1) * pixelStride + 1
-            val row = ByteArray(rowLen)
-            for (y in 0 until h) {
-                val start = y * rowStride
-                val len = min(rowLen, b.limit() - start)
-                b.position(start)
-                b.get(row, 0, len)
-                val o = y * w
-                var x = 0
-                while (x < w) {
-                    val i = x * pixelStride
-                    out[o + x] = if (i < len) row[i] else row[len - 1]
-                    x++
-                }
-            }
-        }
+    /** Итоговое значение пикселя (после finish). */
+    fun pixel(x: Int, y: Int): FloatArray {
+        val k = (y * width + x) * 3
+        return floatArrayOf(acc[k], acc[k + 1], acc[k + 2])
     }
 
     // ---------- Выравнивание (медианные битовые карты) ----------
@@ -147,21 +174,24 @@ class StackMerger(
         var w = width
         var h = height
         var src = y
-        // Уровень 0 - полное разрешение, дальше уменьшение в 2 раза.
         levels.add(Level(w, h, src, median(src)))
         while (min(w, h) > 64) {
             val nw = w / 2
             val nh = h / 2
             val dst = ByteArray(nw * nh)
-            for (yy in 0 until nh) {
-                val r0 = (yy * 2) * w
-                val r1 = r0 + w
-                val o = yy * nw
-                for (xx in 0 until nw) {
-                    val x2 = xx * 2
-                    val s = (src[r0 + x2].toInt() and 0xFF) + (src[r0 + x2 + 1].toInt() and 0xFF) +
-                        (src[r1 + x2].toInt() and 0xFF) + (src[r1 + x2 + 1].toInt() and 0xFF)
-                    dst[o + xx] = (s shr 2).toByte()
+            val s = src
+            val sw = w
+            parallelRows(nh) { y0, y1 ->
+                for (yy in y0 until y1) {
+                    val r0 = (yy * 2) * sw
+                    val r1 = r0 + sw
+                    val o = yy * nw
+                    for (xx in 0 until nw) {
+                        val x2 = xx * 2
+                        val sum = (s[r0 + x2].toInt() and 0xFF) + (s[r0 + x2 + 1].toInt() and 0xFF) +
+                            (s[r1 + x2].toInt() and 0xFF) + (s[r1 + x2 + 1].toInt() and 0xFF)
+                        dst[o + xx] = (sum shr 2).toByte()
+                    }
                 }
             }
             levels.add(Level(nw, nh, dst, median(dst)))
@@ -183,7 +213,6 @@ class StackMerger(
         return 128
     }
 
-    /** Возвращает сдвиг кадра относительно опорного: пиксель (x,y) опорного = (x+dx, y+dy) кадра. */
     private fun align(pyr: List<Level>): Pair<Int, Int> {
         val ref = refPyramid ?: return 0 to 0
         var dx = 0
@@ -192,7 +221,6 @@ class StackMerger(
             if (li < pyr.size - 1) { dx *= 2; dy *= 2 }
             val a = ref[li]
             val b = pyr[li]
-            // На полном разрешении считаем только по центральной области - этого хватает.
             val crop = li == 0
             var best = Long.MAX_VALUE
             var bx = dx
@@ -219,9 +247,9 @@ class StackMerger(
         if (crop) {
             val cx = w / 2
             val cy = h / 2
-            x0 = max(x0, cx - 640); x1 = min(x1, cx + 640)
-            y0 = max(y0, cy - 640); y1 = min(y1, cy + 640)
-        } else if (w * h > 1_500_000) {
+            x0 = max(x0, cx - 512); x1 = min(x1, cx + 512)
+            y0 = max(y0, cy - 512); y1 = min(y1, cy + 512)
+        } else if (w * h > 1_000_000) {
             step = 2
         }
         if (x1 <= x0 || y1 <= y0) return Long.MAX_VALUE
@@ -251,11 +279,11 @@ class StackMerger(
 
     // ---------- Относительная экспозиция ----------
 
-    /** Во сколько раз кадр светлее опорного (по линейной яркости хорошо экспонированных пикселей). */
     private fun relativeExposure(dx: Int, dy: Int): Float {
+        val ry = refY ?: return 1f
         val ratios = FloatArray(60_000)
         var k = 0
-        val step = max(1, (n / 50_000.0).let { Math.sqrt(it) }.toInt())
+        val step = max(1, Math.sqrt(n / 50_000.0).toInt())
         var y = max(0, -dy)
         val yEnd = min(height, height - dy)
         val xStart = max(0, -dx)
@@ -263,11 +291,9 @@ class StackMerger(
         while (y < yEnd && k < ratios.size) {
             var x = xStart
             while (x < xEnd && k < ratios.size) {
-                val r = refY[y * width + x].toInt() and 0xFF
+                val r = ry[y * width + x].toInt() and 0xFF
                 val f = fy[(y + dy) * width + x + dx].toInt() and 0xFF
-                if (r in 25..230 && f in 25..230) {
-                    ratios[k++] = lin[f] / lin[r]
-                }
+                if (r in 25..230 && f in 25..230) ratios[k++] = lin[f] / lin[r]
                 x += step
             }
             y += step
@@ -280,33 +306,46 @@ class StackMerger(
 
     // ---------- Сложение ----------
 
-    private fun accumulate(dx: Int, dy: Int, e: Float, isRef: Boolean) {
+    private fun parallelRows(rows: Int, body: (Int, Int) -> Unit) {
+        val chunk = (rows + threads * 4 - 1) / (threads * 4)
         val tasks = ArrayList<Callable<Unit>>()
-        val chunk = (height + threads - 1) / threads
-        for (t in 0 until threads) {
-            val ys = t * chunk
-            val ye = min(height, ys + chunk)
-            if (ys >= ye) continue
-            tasks.add(Callable { accumulateRows(ys, ye, dx, dy, e, isRef) })
+        var s = 0
+        while (s < rows) {
+            val a = s
+            val b = min(rows, s + chunk)
+            tasks.add(Callable { body(a, b) })
+            s = b
         }
         pool.invokeAll(tasks).forEach { it.get() }
     }
 
+    private fun accumulate(dx: Int, dy: Int, e: Float, isRef: Boolean) {
+        parallelRows(height) { y0, y1 -> accumulateRows(y0, y1, dx, dy, e, isRef) }
+    }
+
     private fun accumulateRows(y0: Int, y1: Int, dx: Int, dy: Int, e: Float, isRef: Boolean) {
         val invE = 1f / e
-        val clipW = 1e-4f * invE * invE * invE // пересвет: почти не учитываем, самый тёмный кадр «побеждает»
+        val clipW = 1e-4f * invE * invE * invE
+        val ws = wsum!!
+        val ry = refY!!
+        val fy = fy
+        val fu = fu
+        val fv = fv
+        val lin = lin
+        val acc = acc
         for (y in y0 until y1) {
             val sy = y + dy
             if (sy < 0 || sy >= height) continue
-            val cy = min(sy / 2, ch - 1)
+            val cRow = min(sy shr 1, ch - 1) * cw
             val rowOut = y * width
             val rowIn = sy * width
             val xs = max(0, -dx)
             val xe = min(width, width - dx)
             for (x in xs until xe) {
                 val sx = x + dx
-                val yv = (fy[rowIn + sx].toInt() and 0xFF).toFloat()
-                val ci = cy * cw + min(sx / 2, cw - 1)
+                val yi = fy[rowIn + sx].toInt() and 0xFF
+                val yv = yi.toFloat()
+                val ci = cRow + min(sx shr 1, cw - 1)
                 val u = (fu[ci].toInt() and 0xFF) - 128f
                 val v = (fv[ci].toInt() and 0xFF) - 128f
                 val r8 = clamp8(yv + 1.402f * v)
@@ -314,17 +353,15 @@ class StackMerger(
                 val b8 = clamp8(yv + 1.772f * u)
                 val m = max(r8, max(g8, b8))
 
-                var w = when {
-                    m >= 250 -> clipW
-                    m > 235 -> (250 - m) / 15f * e
-                    else -> min(1f, (m + 4) / 40f) * e
-                }
+                var w = if (m >= 250) clipW
+                else if (m > 235) (250 - m) / 15f * e
+                else min(1f, (m + 4) / 40f) * e
                 val o = rowOut + x
                 if (!isRef && deghost && m < 250) {
-                    val ry = refY[o].toInt() and 0xFF
-                    if (ry < 245) {
-                        val lf = lin[yv.toInt()] * invE
-                        val lr = lin[ry]
+                    val rv = ry[o].toInt() and 0xFF
+                    if (rv < 245) {
+                        val lf = lin[yi] * invE
+                        val lr = lin[rv]
                         val d = abs(lf - lr) / (lf + lr + 0.02f)
                         if (d > 0.08f) w *= max(0f, 1f - (d - 0.08f) / 0.12f)
                     }
@@ -334,31 +371,32 @@ class StackMerger(
                 acc[k] += w * lin[r8] * invE
                 acc[k + 1] += w * lin[g8] * invE
                 acc[k + 2] += w * lin[b8] * invE
-                wsum[o] += w
+                ws[o] += w
             }
         }
     }
 
-    private fun clamp8(v: Float): Int = when {
-        v <= 0f -> 0
-        v >= 255f -> 255
-        else -> (v + 0.5f).toInt()
-    }
+    private fun clamp8(v: Float): Int = if (v <= 0f) 0 else if (v >= 255f) 255 else (v + 0.5f).toInt()
 
     // ---------- Итог ----------
 
-    /** Нормирует сумму. Возвращает «белую точку» - максимальную яркость относительно опорного кадра. */
+    /** Нормирует сумму. Возвращает «белую точку» - максимум яркости относительно опорного кадра. */
     fun finish(): Float {
-        for (i in 0 until n) {
-            val w = wsum[i]
-            val k = i * 3
-            if (w > 0f) {
-                val inv = 1f / w
-                acc[k] *= inv; acc[k + 1] *= inv; acc[k + 2] *= inv
+        val ws = wsum!!
+        parallelRows(height) { y0, y1 ->
+            for (i in y0 * width until y1 * width) {
+                val w = ws[i]
+                if (w > 0f) {
+                    val inv = 1f / w
+                    val k = i * 3
+                    acc[k] *= inv; acc[k + 1] *= inv; acc[k + 2] *= inv
+                }
             }
         }
-        pool.shutdown()
-        // 99.97-й перцентиль максимального канала, но не меньше 1.
+        wsum = null
+        refY = null
+        refPyramid = null
+        fy = ByteArray(0); fu = ByteArray(0); fv = ByteArray(0)
         val step = max(1, n / 200_000)
         val sample = FloatArray(n / step + 1)
         var k = 0
@@ -373,9 +411,139 @@ class StackMerger(
         return max(1f, s[min(k - 1, (k * 0.9997).toInt())])
     }
 
+    // ---------- Автоэкспозиция и локальное тонирование ----------
+
+    /** Параметры «проявки», рассчитанные по всему снимку. */
+    class Look(val gainLog2: Float, val compression: Float, val midLog2: Float, val grid: FloatArray, val gw: Int, val gh: Int, val block: Int)
+
+    /**
+     * Анализ снимка как у фотоаппарата: средняя яркость -> экспозиция,
+     * динамический диапазон -> насколько сжать света и вытянуть тени.
+     */
+    fun analyze(night: Boolean): Look {
+        val block = max(8, min(width, height) / 160)
+        val gw = (width + block - 1) / block
+        val gh = (height + block - 1) / block
+        val grid = FloatArray(gw * gh)
+        // log2 средней яркости в каждом блоке
+        parallelRows(gh) { g0, g1 ->
+            for (gy in g0 until g1) for (gx in 0 until gw) {
+                var sum = 0.0
+                var c = 0
+                val ys = gy * block
+                val xs = gx * block
+                var y = ys
+                while (y < min(height, ys + block)) {
+                    var x = xs
+                    while (x < min(width, xs + block)) {
+                        val k = (y * width + x) * 3
+                        val l = 0.2126f * acc[k] + 0.7152f * acc[k + 1] + 0.0722f * acc[k + 2]
+                        sum += l
+                        c++
+                        x += 3
+                    }
+                    y += 3
+                }
+                grid[gy * gw + gx] = log2((sum / max(1, c)).toFloat() + 1e-4f)
+            }
+        }
+        val sorted = grid.copyOf()
+        sorted.sort()
+        val pLow = sorted[(sorted.size * 0.02).toInt()]
+        val pHigh = sorted[min(sorted.size - 1, (sorted.size * 0.995).toInt())]
+        val mid = sorted[sorted.size / 2] * 0.5f + grid.average().toFloat() * 0.5f
+
+        // Экспозиция: средние тона -> 18% серого (ночью темнее, чтобы ночь осталась ночью).
+        val target = if (night) log2(0.09f) else log2(0.18f)
+        val gain = (target - mid).coerceIn(-2.5f, 3.5f)
+        // Сжатие диапазона: всё, что шире ~7 ступеней, плавно сжимаем.
+        val range = max(1f, pHigh - pLow)
+        val compression = (7f / range).coerceIn(0.45f, 1f)
+
+        val blurred = boxBlur(boxBlur(grid, gw, gh, max(2, gw / 20)), gw, gh, max(2, gw / 20))
+        return Look(gain, compression, mid, blurred, gw, gh, block)
+    }
+
+    private fun boxBlur(src: FloatArray, w: Int, h: Int, r: Int): FloatArray {
+        val tmp = FloatArray(src.size)
+        val out = FloatArray(src.size)
+        for (y in 0 until h) for (x in 0 until w) {
+            var s = 0f; var c = 0
+            for (k in max(0, x - r)..min(w - 1, x + r)) { s += src[y * w + k]; c++ }
+            tmp[y * w + x] = s / c
+        }
+        for (y in 0 until h) for (x in 0 until w) {
+            var s = 0f; var c = 0
+            for (k in max(0, y - r)..min(h - 1, y + r)) { s += tmp[k * w + x]; c++ }
+            out[y * w + x] = s / c
+        }
+        return out
+    }
+
+    private fun log2(v: Float): Float = (ln(v.toDouble()) / LN2).toFloat()
+
+    /** Готовый к показу JPEG: экспозиция, сжатие светов, вытягивание теней, sRGB, поворот. */
+    fun render(look: Look, rotation: Int): Bitmap {
+        val enc = ByteArray(4097) { i ->
+            val v = i / 4096f
+            val s = if (v <= 0.0031308f) v * 12.92f else (1.055f * v.toDouble().pow(1 / 2.4).toFloat() - 0.055f)
+            (s * 255f + 0.5f).toInt().coerceIn(0, 255).toByte()
+        }
+        val rot = rotation == 90 || rotation == 270
+        val outW = if (rot) height else width
+        val outH = if (rot) width else height
+        val bmp = Bitmap.createBitmap(outW, outH, Bitmap.Config.ARGB_8888)
+        val g = look.grid
+        val gw = look.gw
+        val gh = look.gh
+        val c = look.compression
+        val mid = look.midLog2
+        val gain = look.gainLog2
+        // Обходим строки ВЫХОДНОГО изображения, чтобы писать в Bitmap построчно.
+        parallelRows(outH) { o0, o1 ->
+            val row = IntArray(outW)
+            for (oy in o0 until o1) {
+                for (ox in 0 until outW) {
+                    val x: Int
+                    val y: Int
+                    when (rotation) {
+                        90 -> { x = oy; y = height - 1 - ox }
+                        180 -> { x = width - 1 - ox; y = height - 1 - oy }
+                        270 -> { x = width - 1 - oy; y = ox }
+                        else -> { x = ox; y = oy }
+                    }
+                    val k = (y * width + x) * 3
+                    val r = acc[k]; val gg = acc[k + 1]; val b = acc[k + 2]
+                    val l = 0.2126f * r + 0.7152f * gg + 0.0722f * b + 1e-5f
+                    // Базовый слой (размытая яркость) - билинейно из сетки.
+                    val fx = (x.toFloat() / look.block - 0.5f).coerceIn(0f, (gw - 1).toFloat())
+                    val fy = (y.toFloat() / look.block - 0.5f).coerceIn(0f, (gh - 1).toFloat())
+                    val ix = fx.toInt(); val iy = fy.toInt()
+                    val ax = fx - ix; val ay = fy - iy
+                    val ix1 = min(ix + 1, gw - 1); val iy1 = min(iy + 1, gh - 1)
+                    val base = (g[iy * gw + ix] * (1 - ax) + g[iy * gw + ix1] * ax) * (1 - ay) +
+                        (g[iy1 * gw + ix] * (1 - ax) + g[iy1 * gw + ix1] * ax) * ay
+                    // Сжимаем только крупные перепады яркости, мелкие детали остаются.
+                    val logL = log2(l)
+                    val newLog = mid + (base - mid) * c + (logL - base) + gain
+                    var lo = exp(newLog * LN2F)
+                    // Мягкое «плечо» для светов, как у плёнки.
+                    lo = lo * (1f + lo / 6f) / (1f + lo) * 1.2f
+                    val f = lo / l
+                    val ri = enc[(r * f).coerceIn(0f, 1f).times(4096f).toInt()].toInt() and 0xFF
+                    val gi = enc[(gg * f).coerceIn(0f, 1f).times(4096f).toInt()].toInt() and 0xFF
+                    val bi = enc[(b * f).coerceIn(0f, 1f).times(4096f).toInt()].toInt() and 0xFF
+                    row[ox] = (0xFF shl 24) or (ri shl 16) or (gi shl 8) or bi
+                }
+                synchronized(bmp) { bmp.setPixels(row, 0, outW, 0, oy, outW, 1) }
+            }
+        }
+        return bmp
+    }
+
     /** 16-битный линейный DNG (LinearRaw) - Lightroom открывает его как RAW. */
-    fun writeDng(out: OutputStream, white: Float, orientation: Int, make: String, model: String) {
-        val baseline = ln(white.toDouble()) / ln(2.0)
+    fun writeDng(out: OutputStream, white: Float, extraExposureLog2: Float, orientation: Int, make: String, model: String) {
+        val baseline = ln(white.toDouble()) / ln(2.0) + extraExposureLog2
         LinearDng.write(BufferedOutputStream(out, 1 shl 20), width, height, orientation, baseline, make, model) { y, row ->
             val scale = 65535f / white
             var k = y * width * 3
@@ -388,46 +556,13 @@ class StackMerger(
         }
     }
 
-    /** JPEG-просмотр: мягкое сжатие светов (если есть HDR-запас) + sRGB-гамма, с поворотом. */
-    fun toBitmap(white: Float, rotation: Int): Bitmap {
-        val enc = ByteArray(4097) { i ->
-            val v = i / 4096f
-            val s = if (v <= 0.0031308f) v * 12.92f else (1.055f * v.toDouble().pow(1 / 2.4).toFloat() - 0.055f)
-            (s * 255f + 0.5f).toInt().coerceIn(0, 255).toByte()
-        }
-        val hdr = white > 1.05f
-        val w2 = white * white
-        val outW = if (rotation == 90 || rotation == 270) height else width
-        val outH = if (rotation == 90 || rotation == 270) width else height
-        val px = IntArray(width * height)
-        for (y in 0 until height) {
-            for (x in 0 until width) {
-                val k = (y * width + x) * 3
-                var r = acc[k]; var g = acc[k + 1]; var b = acc[k + 2]
-                if (hdr) {
-                    val l = 0.2126f * r + 0.7152f * g + 0.0722f * b
-                    if (l > 0f) {
-                        val f = (1f + l / w2) / (1f + l)
-                        r *= f; g *= f; b *= f
-                    }
-                }
-                val ri = enc[(r.coerceIn(0f, 1f) * 4096f).toInt()].toInt() and 0xFF
-                val gi = enc[(g.coerceIn(0f, 1f) * 4096f).toInt()].toInt() and 0xFF
-                val bi = enc[(b.coerceIn(0f, 1f) * 4096f).toInt()].toInt() and 0xFF
-                val (ox, oy) = when (rotation) {
-                    90 -> (height - 1 - y) to x
-                    180 -> (width - 1 - x) to (height - 1 - y)
-                    270 -> y to (width - 1 - x)
-                    else -> x to y
-                }
-                px[oy * outW + ox] = (0xFF shl 24) or (ri shl 16) or (gi shl 8) or bi
-            }
-        }
-        return Bitmap.createBitmap(px, outW, outH, Bitmap.Config.ARGB_8888)
-    }
-
     fun release() {
         pool.shutdownNow()
+    }
+
+    companion object {
+        private val LN2 = ln(2.0)
+        private val LN2F = ln(2.0).toFloat()
     }
 }
 

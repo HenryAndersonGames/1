@@ -63,7 +63,7 @@ class CameraController(
         fun onShotSaved(uri: Uri?, mime: String?, thumb: Bitmap?, message: String?)
         fun onFocusResult(success: Boolean)
         fun onError(message: String)
-        fun onStackProgress(text: String?)
+        fun onStackProgress(text: String?, center: Boolean)
         fun onManualRejected()
     }
 
@@ -137,12 +137,14 @@ class CameraController(
     // ---------- Жизненный цикл ----------
 
     fun start() {
+        motion.start()
         startThread()
         if (textureView.isAvailable) openCamera()
         else textureView.surfaceTextureListener = surfaceListener
     }
 
     fun stop() {
+        motion.stop()
         closeCamera()
         stopThread()
     }
@@ -908,6 +910,7 @@ class CameraController(
     // ---------- Программный RAW (серия кадров) ----------
 
     private val stackExec = Executors.newSingleThreadExecutor()
+    private val motion = MotionDetector(activity)
     private val procExec = Executors.newSingleThreadExecutor()
     @Volatile private var frameCounter = 0L
     @Volatile private var lastAeState: Int? = null
@@ -960,17 +963,18 @@ class CameraController(
             b.set(CaptureRequest.CONTROL_AE_MODE, CameraMetadata.CONTROL_AE_MODE_ON)
             b.set(CaptureRequest.CONTROL_AE_EXPOSURE_COMPENSATION, comp)
             b.set(CaptureRequest.CONTROL_AE_LOCK, lock)
-            if (preset.slowFps) info.slowFpsRange?.let { b.set(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, it) }
+            if (preset.night) info.slowFpsRange?.let { b.set(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, it) }
         }
         if (toYuv) {
+            // Ночью - качественный шумодав камеры (кадров меньше, ISO выше), днём - лёгкий.
             when {
-                CameraMetadata.NOISE_REDUCTION_MODE_MINIMAL in info.nrModes ->
-                    b.set(CaptureRequest.NOISE_REDUCTION_MODE, CameraMetadata.NOISE_REDUCTION_MODE_MINIMAL)
+                preset.night && CameraMetadata.NOISE_REDUCTION_MODE_HIGH_QUALITY in info.nrModes ->
+                    b.set(CaptureRequest.NOISE_REDUCTION_MODE, CameraMetadata.NOISE_REDUCTION_MODE_HIGH_QUALITY)
                 CameraMetadata.NOISE_REDUCTION_MODE_FAST in info.nrModes ->
                     b.set(CaptureRequest.NOISE_REDUCTION_MODE, CameraMetadata.NOISE_REDUCTION_MODE_FAST)
             }
-            if (CameraMetadata.EDGE_MODE_OFF in info.edgeModes) {
-                b.set(CaptureRequest.EDGE_MODE, CameraMetadata.EDGE_MODE_OFF)
+            if (CameraMetadata.EDGE_MODE_FAST in info.edgeModes) {
+                b.set(CaptureRequest.EDGE_MODE, CameraMetadata.EDGE_MODE_FAST)
             }
             when (tm) {
                 Tonemap.PRESET_SRGB -> {
@@ -1014,7 +1018,7 @@ class CameraController(
         return cond()
     }
 
-    private fun progress(text: String?) = main.post { listener.onStackProgress(text) }
+    private fun progress(text: String?, center: Boolean = true) = main.post { listener.onStackProgress(text, center) }
 
     @Volatile private var stackBusy = false
 
@@ -1046,73 +1050,125 @@ class CameraController(
         val size = activeOutput ?: return
         val preset = settings.stackPreset
         val tm = tonemapFor(info)
-        val total = preset.groups.sumOf { it.second }
+        val t0 = SystemClock.elapsedRealtime()
+
+        progress("Не двигайте телефон")
 
         // 1. Фокус
         if (!isManualFocus() && info.hasAf && tapRegions == null) {
-            progress("Фокусировка...")
             buildPreview()?.let {
                 it.set(CaptureRequest.CONTROL_AF_TRIGGER, CameraMetadata.CONTROL_AF_TRIGGER_START)
                 s.capture(it.build(), previewCallback, bg)
             }
-            waitFor(1500) {
+            waitFor(1200) {
                 lastAfState == CameraMetadata.CONTROL_AF_STATE_FOCUSED_LOCKED ||
                     lastAfState == CameraMetadata.CONTROL_AF_STATE_NOT_FOCUSED_LOCKED
             }
         }
 
-        // 2. Обработчик кадров
+        // 2. Штатив или руки? Со штатива можно длинные выдержки и низкий ISO.
+        val steady = motion.isSteady()
+        val maxExp = if (steady) preset.steadyMaxExpNs else preset.handheldMaxExpNs
+        val baseCount = if (steady) preset.steadyFrames else preset.frames
+
+        // 3. Конвейер: кадр сразу копируется в память (камера свободна), обработка - отдельно.
         val merger = StackMerger(size.width, size.height, preset.deghost, tm == Tonemap.GAMMA22)
         val processed = java.util.concurrent.atomic.AtomicInteger(0)
         val failed = java.util.concurrent.atomic.AtomicInteger(0)
+        var requested = 0
         var procError: String? = null
+        var firstStats: FloatArray? = null
+        val frameBytes = Frame.bytesFor(size.width, size.height)
+        val copyExec = Executors.newSingleThreadExecutor()
         reader.setOnImageAvailableListener({ r ->
             val img = try { r.acquireNextImage() } catch (_: Exception) { null }
-            if (img != null) {
-                procExec.execute {
-                    try {
-                        if (procError == null) merger.addFrame(img)
-                    } catch (e: Throwable) {
-                        procError = e.message ?: e.toString()
-                    } finally {
-                        img.close()
-                        val done = processed.incrementAndGet()
-                        progress("Обработка $done/$total - не двигайте телефон")
+            if (img != null) copyExec.execute {
+                var frame: Frame? = null
+                try {
+                    // Если памяти мало - ждём, пока обработка освободит место.
+                    waitFor(20_000) { freeMemory() > frameBytes + 48L * 1024 * 1024 }
+                    frame = Frame.from(img)
+                } catch (e: Throwable) {
+                    procError = "копирование кадра: ${e.message}"
+                } finally {
+                    img.close()
+                }
+                val f = frame
+                if (f == null) {
+                    failed.incrementAndGet()
+                } else {
+                    if (firstStats == null) firstStats = f.stats()
+                    procExec.execute {
+                        try {
+                            if (procError == null) merger.add(f)
+                        } catch (e: Throwable) {
+                            procError = e.message ?: e.toString()
+                        } finally {
+                            processed.incrementAndGet()
+                            if (state != STATE_STACK) progress("Обработка ${processed.get()}/$requested", center = false)
+                        }
                     }
                 }
             }
         }, bg)
 
-        val cb = object : CameraCaptureSession.CaptureCallback() {
-            override fun onCaptureFailed(sess: CameraCaptureSession, request: CaptureRequest, failure: CaptureFailure) {
-                failed.incrementAndGet()
+        fun burstAndWait(reqs: List<CaptureRequest>) {
+            if (reqs.isEmpty()) return
+            requested += reqs.size
+            val latch = java.util.concurrent.CountDownLatch(reqs.size)
+            val cb = object : CameraCaptureSession.CaptureCallback() {
+                override fun onCaptureCompleted(sess: CameraCaptureSession, request: CaptureRequest, result: TotalCaptureResult) {
+                    latch.countDown()
+                }
+                override fun onCaptureFailed(sess: CameraCaptureSession, request: CaptureRequest, failure: CaptureFailure) {
+                    failed.incrementAndGet()
+                    latch.countDown()
+                }
             }
+            s.captureBurst(reqs, cb, bg)
+            latch.await(reqs.size * 3L + 10L, TimeUnit.SECONDS)
         }
 
-        val expNs = if (isManualExposure()) resolveManualExposure().second else lastExp
-        main.post { listener.onCaptureStarted(expNs) }
-        progress("Съёмка серии: $total кадров - не двигайте телефон")
+        /** Сколько и каких дополнительных кадров нужно, судя по первому кадру. */
+        fun bracketPlan(): List<Pair<Double, Int>> {
+            if (!preset.adaptive) return emptyList()
+            waitFor(3000) { firstStats != null }
+            val st = firstStats ?: return emptyList()
+            val clip = st[0]
+            val dark = st[1]
+            val plan = ArrayList<Pair<Double, Int>>()
+            if (clip > 0.003f) plan.add(-2.0 to 2)          // пересвет -> тёмные кадры для светов
+            if (clip > 0.04f) plan.add(-4.0 to 1)           // сильный пересвет (лампы, солнце)
+            if (!preset.night && dark > 0.25f) plan.add(1.5 to 2) // глубокие тени -> светлые кадры
+            return plan
+        }
 
-        val useManual = manualConfirmed(info) && info.manualSensor
-        if (useManual) {
-            // Точные ISO/выдержка на каждый кадр - камера их слушается.
+        val expForUi: Long
+        if (manualExposureUsable(info)) {
+            // Точные ISO и выдержка на каждый кадр.
             val base = if (isManualExposure()) resolveManualExposure().let { it.first.toDouble() * it.second }
             else lastIso.toDouble() * lastExp * 2.0.pow(settings.ev * info.evStep.toDouble())
-            val reqs = ArrayList<CaptureRequest>()
-            for ((ev, count) in preset.groups) {
-                val m = splitExposure(info, base * 2.0.pow(ev), preset.maxExpNs)
-                repeat(count) { stackRequest(info, preset, tm, m, 0, false, true)?.let { reqs.add(it.build()) } }
-            }
+            val bm = splitExposure(info, base, maxExp)
+            expForUi = bm.second
+            main.post { listener.onCaptureStarted(bm.second) }
+            progress("Не двигайте телефон: ISO ${bm.first}, ${Values.shutterText(bm.second)} x $baseCount" +
+                if (steady) " (штатив)" else "")
             s.stopRepeating()
-            s.captureBurst(reqs, cb, bg)
+            burstAndWait((0 until baseCount).mapNotNull { stackRequest(info, preset, tm, bm, 0, false, true)?.build() })
+            for ((ev, count) in bracketPlan()) {
+                val m = splitExposure(info, base * 2.0.pow(ev), maxExp)
+                burstAndWait((0 until count).mapNotNull { stackRequest(info, preset, tm, m, 0, false, true)?.build() })
+            }
         } else {
-            // Экспокоррекция + блокировка автоэкспозиции для каждой группы.
+            // Камера не слушается ручных настроек: экспокоррекция + блокировка автоэкспозиции.
+            expForUi = lastExp
+            main.post { listener.onCaptureStarted(lastExp) }
             val step = info.evStep.toDouble()
-            for ((ev, count) in preset.groups) {
+            fun group(ev: Double, count: Int) {
                 val comp = (settings.ev + Math.round(ev / step).toInt()).coerceIn(info.evRange.lower, info.evRange.upper)
                 stackRequest(info, preset, tm, null, comp, false, false)?.let { s.setRepeatingRequest(it.build(), previewCallback, bg) }
                 val f0 = frameCounter
-                waitFor(2500) {
+                waitFor(2000) {
                     frameCounter - f0 >= 4 && lastComp == comp && (
                         lastAeState == CameraMetadata.CONTROL_AE_STATE_CONVERGED ||
                             lastAeState == CameraMetadata.CONTROL_AE_STATE_FLASH_REQUIRED ||
@@ -1120,53 +1176,58 @@ class CameraController(
                 }
                 stackRequest(info, preset, tm, null, comp, true, false)?.let { s.setRepeatingRequest(it.build(), previewCallback, bg) }
                 val f1 = frameCounter
-                waitFor(600) { frameCounter - f1 >= 3 }
-                val latch = java.util.concurrent.CountDownLatch(count)
-                val groupCb = object : CameraCaptureSession.CaptureCallback() {
-                    override fun onCaptureCompleted(sess: CameraCaptureSession, request: CaptureRequest, result: TotalCaptureResult) {
-                        latch.countDown()
-                    }
-                    override fun onCaptureFailed(sess: CameraCaptureSession, request: CaptureRequest, failure: CaptureFailure) {
-                        failed.incrementAndGet()
-                        latch.countDown()
-                    }
-                }
-                val reqs = (0 until count).mapNotNull { stackRequest(info, preset, tm, null, comp, true, true)?.build() }
-                s.captureBurst(reqs, groupCb, bg)
-                latch.await(20, TimeUnit.SECONDS)
+                waitFor(500) { frameCounter - f1 >= 3 }
+                burstAndWait((0 until count).mapNotNull { stackRequest(info, preset, tm, null, comp, true, true)?.build() })
             }
+            group(0.0, baseCount)
+            for ((ev, count) in bracketPlan()) group(ev, count)
         }
+        val tCapture = SystemClock.elapsedRealtime()
 
-        // 3. Ждём обработку всех кадров
-        waitFor(total * 4000L + 15_000L) { processed.get() + failed.get() >= total || procError != null }
-        reader.setOnImageAvailableListener({ r -> try { r.acquireNextImage()?.close() } catch (_: Exception) {} }, bg)
-
-        // Камера свободна - возвращаем превью, пока сохраняем.
+        // 4. Камера свободна - сразу возвращаем живое превью, обработка идёт в фоне.
         bg?.post {
             afTriggered = true
             unlockAndResume()
         }
+        progress(null)
+        progress("Обработка ${processed.get()}/$requested", center = false)
 
+        waitFor(requested * 6000L + 20_000L) { processed.get() + failed.get() >= requested || procError != null }
+        copyExec.shutdown()
+        reader.setOnImageAvailableListener({ r -> try { r.acquireNextImage()?.close() } catch (_: Exception) {} }, bg)
         procError?.let { throw IllegalStateException(it) }
         if (merger.frames == 0) throw IllegalStateException("не получено ни одного кадра")
+        val tProc = SystemClock.elapsedRealtime()
 
-        progress("Сохранение (${merger.frames} кадров)...")
+        // 5. Проявка и сохранение
+        progress("Проявка (${merger.frames} кадров)...", center = false)
         val white = merger.finish()
+        val look = merger.analyze(preset.night)
         val orientation = jpegOrientation(info)
         val name = "STACK_" + SimpleDateFormat("yyyyMMdd_HHmmss_SSS", Locale.US).format(Date())
-        val dngUri = writeToMediaStore("$name.dng", MIME_DNG) {
-            merger.writeDng(it, white, orientation, android.os.Build.MANUFACTURER, android.os.Build.MODEL)
-        }
-        var bmp: Bitmap? = merger.toBitmap(white, orientation)
-        val jpgUri = writeToMediaStore("$name.jpg", "image/jpeg") { bmp!!.compress(Bitmap.CompressFormat.JPEG, 95, it) }
-        val thumb = Bitmap.createScaledBitmap(bmp!!, 240, 240 * bmp.height / bmp.width, true)
+        val bmp = merger.render(look, orientation)
+        val jpgUri = writeToMediaStore("$name.jpg", "image/jpeg") { bmp.compress(Bitmap.CompressFormat.JPEG, 95, it) }
+        val thumb = Bitmap.createScaledBitmap(bmp, 240, 240 * bmp.height / bmp.width, true)
         bmp.recycle()
-        bmp = null
+        progress("Сохранение DNG...", center = false)
+        writeToMediaStore("$name.dng", MIME_DNG) {
+            merger.writeDng(it, white, look.gainLog2, orientation, android.os.Build.MANUFACTURER, android.os.Build.MODEL)
+        }
         merger.release()
-        val hdr = if (white > 1.05f) ", запас по светам +%.1f EV".format(Locale.US, ln(white.toDouble()) / ln(2.0)) else ""
-        val msg = "Сохранено: DNG + JPEG из ${merger.frames} кадров$hdr"
-        Log.i(TAG, "stack saved: $dngUri, $jpgUri")
+        val tSave = SystemClock.elapsedRealtime()
+
+        val hdr = if (white > 1.05f) ", света +%.1f EV".format(Locale.US, ln(white.toDouble()) / ln(2.0)) else ""
+        val msg = "Готово: ${merger.frames} кадров по ${Values.shutterText(expForUi)}$hdr\n" +
+            "съёмка %.1f с, обработка %.1f с, сохранение %.1f с".format(
+                Locale.US, (tCapture - t0) / 1000.0, (tProc - tCapture) / 1000.0, (tSave - tProc) / 1000.0,
+            )
+        Log.i(TAG, msg)
         main.post { listener.onShotSaved(jpgUri, "image/jpeg", thumb, msg) }
+    }
+
+    private fun freeMemory(): Long {
+        val rt = Runtime.getRuntime()
+        return rt.maxMemory() - (rt.totalMemory() - rt.freeMemory())
     }
 
     companion object {
