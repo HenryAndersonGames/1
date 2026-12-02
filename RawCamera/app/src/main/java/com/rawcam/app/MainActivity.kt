@@ -147,6 +147,13 @@ class MainActivity : Activity(), CameraController.Listener {
 
     override fun onResume() {
         super.onResume()
+        // Последний снимок - на миниатюру (быстрый вход в галерею).
+        Thread {
+            val last = GalleryActivity.query(this).firstOrNull { it.mime != CameraController.MIME_DNG }
+                ?: GalleryActivity.query(this).firstOrNull()
+            val bmp = last?.let { LinearImage.thumbnail(contentResolver, it.uri, it.mime, 160) }
+            if (bmp != null) runOnUiThread { if (imgThumb.drawable == null) imgThumb.setImageBitmap(bmp) }
+        }.start()
         orientationListener.enable()
         if (checkSelfPermission(Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED) {
             controller.start()
@@ -282,7 +289,9 @@ class MainActivity : Activity(), CameraController.Listener {
 
         btnShutter.setOnClickListener { onShutter() }
         btnLens.setOnClickListener { chooseLens() }
-        imgThumb.setOnClickListener { openLast() }
+        imgThumb.setOnClickListener {
+            startActivity(android.content.Intent(this, GalleryActivity::class.java))
+        }
 
         overlay.onTap = { nx, ny, x, y ->
             if (controller.isManualFocus() && controller.isManualExposure()) {
