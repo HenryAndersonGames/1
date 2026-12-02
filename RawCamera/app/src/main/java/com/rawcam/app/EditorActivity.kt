@@ -59,6 +59,7 @@ class EditorActivity : Activity() {
     @Volatile private var rendering = false
     @Volatile private var dirty = false
     private var ignoreSeek = false
+    private var editMode = false
 
     private fun pct(v: Float) = (if (v > 0) "+" else "") + (v * 100).roundToInt()
 
@@ -109,15 +110,19 @@ class EditorActivity : Activity() {
             gravity = Gravity.CENTER
             maxLines = 1
         }, LinearLayout.LayoutParams(0, -2, 1f))
-        bar.addView(textButton("Сброс") { reset() })
+        val btnReset = textButton("Сброс") { reset() }
+        bar.addView(btnReset)
         btnSave = textButton("Сохранить PNG") { save() }.apply { setTextColor(0xFFFFC83D.toInt()) }
         bar.addView(btnSave)
+        val btnEdit = textButton("Редактировать") {}.apply { setTextColor(0xFFFFC83D.toInt()) }
+        bar.addView(btnEdit)
         root.addView(bar, LinearLayout.LayoutParams(-1, dp(52)))
 
         // Картинка (удерживайте палец - покажет оригинал)
         val imgFrame = android.widget.FrameLayout(this)
         image = ImageView(this).apply { scaleType = ImageView.ScaleType.FIT_CENTER }
         image.setOnTouchListener { _, e ->
+            if (!editMode) return@setOnTouchListener true
             when (e.action) {
                 MotionEvent.ACTION_DOWN -> original?.let { image.setImageBitmap(it) }
                 MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> current?.let { image.setImageBitmap(it) }
@@ -129,13 +134,14 @@ class EditorActivity : Activity() {
         imgFrame.addView(progress, android.widget.FrameLayout.LayoutParams(dp(48), dp(48), Gravity.CENTER))
         root.addView(imgFrame, LinearLayout.LayoutParams(-1, 0, 1.1f))
 
-        root.addView(TextView(this).apply {
+        val hint = TextView(this).apply {
             text = "Удерживайте фото - оригинал. Двойное нажатие на название - сброс ползунка."
             setTextColor(0x66FFFFFF)
             textSize = 11f
             gravity = Gravity.CENTER
             setPadding(dp(8), dp(4), dp(8), dp(4))
-        })
+        }
+        root.addView(hint)
 
         // Ползунки
         val list = LinearLayout(this).apply {
@@ -143,8 +149,18 @@ class EditorActivity : Activity() {
             setPadding(dp(16), 0, dp(16), dp(8))
         }
         for (s in sliders) list.addView(buildSlider(s))
-        root.addView(ScrollView(this).apply { addView(list) }, LinearLayout.LayoutParams(-1, 0, 1f))
+        val scroll = ScrollView(this).apply { addView(list) }
+        root.addView(scroll, LinearLayout.LayoutParams(-1, 0, 1f))
         setContentView(root)
+
+        // Сначала - просмотр; ползунки появляются по кнопке «Редактировать».
+        val editViews = listOf<View>(btnReset, btnSave, hint, scroll)
+        editViews.forEach { it.visibility = View.GONE }
+        btnEdit.setOnClickListener {
+            editMode = true
+            editViews.forEach { it.visibility = View.VISIBLE }
+            btnEdit.visibility = View.GONE
+        }
 
         worker.execute {
             try {
