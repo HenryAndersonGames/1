@@ -1049,6 +1049,10 @@ class CameraController(
         val reader = yuvReader ?: return
         val size = activeOutput ?: return
         val preset = settings.stackPreset
+        if (preset.durationSec > 0) {
+            runLong(preset)
+            return
+        }
         val tm = tonemapFor(info)
         val t0 = SystemClock.elapsedRealtime()
 
@@ -1222,6 +1226,119 @@ class CameraController(
                 Locale.US, (tCapture - t0) / 1000.0, (tProc - tCapture) / 1000.0, (tSave - tProc) / 1000.0,
             )
         Log.i(TAG, msg)
+        main.post { listener.onShotSaved(jpgUri, "image/jpeg", thumb, msg) }
+    }
+
+    /** Длинная выдержка: поток коротких кадров, каждый выравнивается и сразу добавляется. */
+    private fun runLong(preset: StackPreset) {
+        val info = current ?: return
+        val s = session ?: return
+        val reader = yuvReader ?: return
+        val size = activeOutput ?: return
+        val tm = tonemapFor(info)
+
+        progress("Не двигайте телефон")
+        if (!isManualFocus() && info.hasAf && tapRegions == null) {
+            buildPreview()?.let {
+                it.set(CaptureRequest.CONTROL_AF_TRIGGER, CameraMetadata.CONTROL_AF_TRIGGER_START)
+                s.capture(it.build(), previewCallback, bg)
+            }
+            waitFor(1200) {
+                lastAfState == CameraMetadata.CONTROL_AF_STATE_FOCUSED_LOCKED ||
+                    lastAfState == CameraMetadata.CONTROL_AF_STATE_NOT_FOCUSED_LOCKED
+            }
+        }
+        val steady = motion.isSteady()
+        val frameMax = if (steady) preset.steadyMaxExpNs else preset.handheldMaxExpNs
+
+        val acc = LongExposure(size.width, size.height, tm == Tonemap.GAMMA22)
+        val busy = java.util.concurrent.atomic.AtomicBoolean(false)
+        val processed = java.util.concurrent.atomic.AtomicInteger(0)
+        val arrived = java.util.concurrent.atomic.AtomicInteger(0)
+        val collecting = java.util.concurrent.atomic.AtomicBoolean(true)
+        var procError: String? = null
+        reader.setOnImageAvailableListener({ r ->
+            val img = try { r.acquireNextImage() } catch (_: Exception) { null } ?: return@setOnImageAvailableListener
+            arrived.incrementAndGet()
+            // Не успеваем обработать - пропускаем кадр, чтобы камера не вставала.
+            if (!collecting.get() || procError != null || !busy.compareAndSet(false, true)) {
+                img.close()
+                return@setOnImageAvailableListener
+            }
+            procExec.execute {
+                var frame: Frame? = null
+                try {
+                    frame = Frame.from(img)
+                } catch (e: Throwable) {
+                    procError = e.message ?: e.toString()
+                } finally {
+                    img.close()
+                }
+                try {
+                    frame?.let { acc.add(it) }
+                    if (frame != null) processed.incrementAndGet()
+                } catch (e: Throwable) {
+                    procError = e.message ?: e.toString()
+                } finally {
+                    busy.set(false)
+                }
+            }
+        }, bg)
+
+        val expUsed: Long
+        val isoUsed: Int
+        if (manualExposureUsable(info)) {
+            val base = if (isManualExposure()) resolveManualExposure().let { it.first.toDouble() * it.second }
+            else lastIso.toDouble() * lastExp * 2.0.pow(settings.ev * info.evStep.toDouble())
+            val m = splitExposure(info, base, frameMax)
+            expUsed = m.second
+            isoUsed = m.first
+            stackRequest(info, preset, tm, m, 0, false, true)?.let { s.setRepeatingRequest(it.build(), null, bg) }
+        } else {
+            expUsed = lastExp
+            isoUsed = lastIso
+            val comp = settings.ev.coerceIn(info.evRange.lower, info.evRange.upper)
+            stackRequest(info, preset, tm, null, comp, true, false)?.let { s.setRepeatingRequest(it.build(), previewCallback, bg) }
+            val f1 = frameCounter
+            waitFor(500) { frameCounter - f1 >= 3 }
+            stackRequest(info, preset, tm, null, comp, true, true)?.let { s.setRepeatingRequest(it.build(), null, bg) }
+        }
+        main.post { listener.onCaptureStarted(0L) }
+
+        val start = SystemClock.elapsedRealtime()
+        val durMs = preset.durationSec * 1000L
+        while (SystemClock.elapsedRealtime() - start < durMs && procError == null) {
+            val t = (SystemClock.elapsedRealtime() - start) / 1000.0
+            progress("Выдержка %.1f / %d с\n%d кадров".format(Locale.US, t, preset.durationSec, processed.get()))
+            Thread.sleep(200)
+        }
+        collecting.set(false)
+        waitFor(10_000) { !busy.get() }
+        reader.setOnImageAvailableListener({ r -> try { r.acquireNextImage()?.close() } catch (_: Exception) {} }, bg)
+        bg?.post {
+            afTriggered = true
+            unlockAndResume()
+        }
+        progress(null)
+        procError?.let { throw IllegalStateException(it) }
+        if (acc.frames == 0) throw IllegalStateException("не получено ни одного кадра")
+
+        progress("Сохранение (${acc.frames} кадров)...", center = false)
+        val orientation = jpegOrientation(info)
+        val name = "LONG_" + SimpleDateFormat("yyyyMMdd_HHmmss_SSS", Locale.US).format(Date())
+        val bmp = acc.render(orientation)
+        val jpgUri = writeToMediaStore("$name.jpg", "image/jpeg") { bmp.compress(Bitmap.CompressFormat.JPEG, 95, it) }
+        val thumb = Bitmap.createScaledBitmap(bmp, 240, 240 * bmp.height / bmp.width, true)
+        bmp.recycle()
+        writeToMediaStore("$name.dng", MIME_DNG) {
+            acc.writeDng(it, orientation, android.os.Build.MANUFACTURER, android.os.Build.MODEL)
+        }
+        val crop = acc.cropRect()
+        val kept = (crop[2] - crop[0]).toLong() * (crop[3] - crop[1]) * 100 / (size.width.toLong() * size.height)
+        acc.release()
+        val msg = "Выдержка ${preset.durationSec} с: ${acc.frames} кадров по ${Values.shutterText(expUsed)}, ISO $isoUsed" +
+            (if (steady) " (штатив)" else " (с рук)") + "\nкадр после стабилизации: $kept%"
+        Log.i(TAG, msg + ", пришло кадров: ${arrived.get()}")
         main.post { listener.onShotSaved(jpgUri, "image/jpeg", thumb, msg) }
     }
 

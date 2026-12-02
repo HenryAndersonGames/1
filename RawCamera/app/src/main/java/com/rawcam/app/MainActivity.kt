@@ -250,8 +250,12 @@ class MainActivity : Activity(), CameraController.Listener {
             s.stackPreset = StackPreset.entries[(s.stackPreset.ordinal + 1) % StackPreset.entries.size]
             refreshTopBar()
             val p = s.stackPreset
-            val extra = if (p.adaptive) " + доп. кадры для светов/теней, если нужны" else ""
-            toast(p.title + ": " + p.frames + " кадров" + extra)
+            if (p.durationSec > 0) {
+                toast(p.title + ": поток кадров со стабилизацией - вода и огни размываются, остальное резкое")
+            } else {
+                val extra = if (p.adaptive) " + доп. кадры для светов/теней, если нужны" else ""
+                toast(p.title + ": " + p.frames + " кадров" + extra)
+            }
         }
         btnFlash.setOnClickListener {
             val s = controller.settings
