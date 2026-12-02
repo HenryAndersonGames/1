@@ -1275,8 +1275,7 @@ class CameraController(
                     img.close()
                 }
                 try {
-                    frame?.let { acc.add(it) }
-                    if (frame != null) processed.incrementAndGet()
+                    if (frame != null && acc.add(frame)) processed.incrementAndGet()
                 } catch (e: Throwable) {
                     procError = e.message ?: e.toString()
                 } finally {
@@ -1323,21 +1322,31 @@ class CameraController(
         procError?.let { throw IllegalStateException(it) }
         if (acc.frames == 0) throw IllegalStateException("не получено ни одного кадра")
 
-        progress("Сохранение (${acc.frames} кадров)...", center = false)
+        progress("Проявка (${acc.frames} кадров)...", center = false)
         val orientation = jpegOrientation(info)
         val name = "LONG_" + SimpleDateFormat("yyyyMMdd_HHmmss_SSS", Locale.US).format(Date())
-        val bmp = acc.render(orientation)
+        val crop = acc.cropRect()
+        val kept = (crop[2] - crop[0]).toLong() * (crop[3] - crop[1]) * 100 / (size.width.toLong() * size.height)
+        val nFrames = acc.frames
+        val nSkipped = acc.skipped
+        val (linear, lw, lh) = acc.toLinear()
+        acc.release()
+        // Та же «проявка», что и у серий: автоэкспозиция, сжатие светов, вытягивание теней.
+        val dev = StackMerger(lw, lh, false, tm == Tonemap.GAMMA22, linear)
+        val white = dev.whitePoint()
+        val look = dev.analyze(night = true)
+        val bmp = dev.render(look, orientation)
         val jpgUri = writeToMediaStore("$name.jpg", "image/jpeg") { bmp.compress(Bitmap.CompressFormat.JPEG, 95, it) }
         val thumb = Bitmap.createScaledBitmap(bmp, 240, 240 * bmp.height / bmp.width, true)
         bmp.recycle()
+        progress("Сохранение DNG...", center = false)
         writeToMediaStore("$name.dng", MIME_DNG) {
-            acc.writeDng(it, orientation, android.os.Build.MANUFACTURER, android.os.Build.MODEL)
+            dev.writeDng(it, white, look.gainLog2, orientation, android.os.Build.MANUFACTURER, android.os.Build.MODEL)
         }
-        val crop = acc.cropRect()
-        val kept = (crop[2] - crop[0]).toLong() * (crop[3] - crop[1]) * 100 / (size.width.toLong() * size.height)
-        acc.release()
-        val msg = "Выдержка ${preset.durationSec} с: ${acc.frames} кадров по ${Values.shutterText(expUsed)}, ISO $isoUsed" +
-            (if (steady) " (штатив)" else " (с рук)") + "\nкадр после стабилизации: $kept%"
+        dev.release()
+        val msg = "Выдержка ${preset.durationSec} с: сложено $nFrames кадров по ${Values.shutterText(expUsed)}, ISO $isoUsed" +
+            (if (steady) " (штатив)" else " (с рук)") +
+            "\nпропущено при выравнивании: $nSkipped, кадр после обрезки: $kept%"
         Log.i(TAG, msg + ", пришло кадров: ${arrived.get()}")
         main.post { listener.onShotSaved(jpgUri, "image/jpeg", thumb, msg) }
     }

@@ -99,14 +99,16 @@ class StackMerger(
     val height: Int,
     private val deghost: Boolean,
     private val gamma22: Boolean,
+    /** Готовое линейное RGB (например, из длинной выдержки) - тогда только «проявка». */
+    prebuilt: FloatArray? = null,
 ) {
     private val n = width * height
     private val cw = width / 2
     private val ch = height / 2
 
     /** Взвешенная сумма линейного RGB, после finish() - итоговые значения. */
-    private val acc = FloatArray(n * 3)
-    private var wsum: FloatArray? = FloatArray(n)
+    private val acc = prebuilt ?: FloatArray(n * 3)
+    private var wsum: FloatArray? = if (prebuilt == null) FloatArray(n) else null
 
     private var refY: ByteArray? = null
     private var refPyramid: List<Level>? = null
@@ -397,6 +399,11 @@ class StackMerger(
         refY = null
         refPyramid = null
         fy = ByteArray(0); fu = ByteArray(0); fv = ByteArray(0)
+        return whitePoint()
+    }
+
+    /** 99.97-й перцентиль максимального канала, но не меньше 1. */
+    fun whitePoint(): Float {
         val step = max(1, n / 200_000)
         val sample = FloatArray(n / step + 1)
         var k = 0

@@ -33,11 +33,11 @@ enum class StackPreset(
     HDR("HDR", 3, 3, true, false, true, 33_000_000L, 250_000_000L),
     CLEAN("Без шума", 6, 6, true, false, false, 33_000_000L, 250_000_000L),
     NIGHT("Ночь", 6, 4, true, true, true, 100_000_000L, 1_000_000_000L),
-    LONG2("Выдержка 2 с", 0, 0, false, false, false, 66_000_000L, 250_000_000L, 2),
-    LONG4("Выдержка 4 с", 0, 0, false, false, false, 66_000_000L, 250_000_000L, 4),
-    LONG8("Выдержка 8 с", 0, 0, false, false, false, 66_000_000L, 250_000_000L, 8),
-    LONG15("Выдержка 15 с", 0, 0, false, false, false, 66_000_000L, 250_000_000L, 15),
-    LONG30("Выдержка 30 с", 0, 0, false, false, false, 66_000_000L, 250_000_000L, 30),
+    LONG2("Выдержка 2 с", 0, 0, false, false, false, 33_000_000L, 250_000_000L, 2),
+    LONG4("Выдержка 4 с", 0, 0, false, false, false, 33_000_000L, 250_000_000L, 4),
+    LONG8("Выдержка 8 с", 0, 0, false, false, false, 33_000_000L, 250_000_000L, 8),
+    LONG15("Выдержка 15 с", 0, 0, false, false, false, 33_000_000L, 250_000_000L, 15),
+    LONG30("Выдержка 30 с", 0, 0, false, false, false, 33_000_000L, 250_000_000L, 30),
 }
 
 enum class FlashMode(val title: String) {

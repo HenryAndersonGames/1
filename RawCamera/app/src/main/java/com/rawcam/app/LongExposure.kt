@@ -1,11 +1,9 @@
 package com.rawcam.app
 
-import android.graphics.Bitmap
-import java.io.BufferedOutputStream
-import java.io.OutputStream
 import java.util.concurrent.Callable
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
+import kotlin.math.PI
 import kotlin.math.abs
 import kotlin.math.cos
 import kotlin.math.max
@@ -16,10 +14,12 @@ import kotlin.math.sqrt
 
 /**
  * Длинная выдержка с рук: поток коротких кадров складывается «на лету».
- * Каждый кадр выравнивается относительно первого (сдвиг + поворот), края потом обрезаются.
- * Кадры не хранятся - память не растёт, сколько бы ни длилась выдержка.
+ *
+ * Выравнивание - фазовая корреляция (через БПФ): надёжно работает и днём, и ночью по точечным огням.
+ * Сначала грубо по уменьшенному кадру, потом точно по 5 участкам -> сдвиг + поворот.
+ * Кадр, который не удалось уверенно выровнять, пропускается (иначе изображение «двоится»).
  */
-class LongExposure(val width: Int, val height: Int, gamma22: Boolean) {
+class LongExposure(val width: Int, val height: Int, private val gamma22: Boolean) {
 
     private val n = width * height
     private val cw = width / 2
@@ -31,17 +31,17 @@ class LongExposure(val width: Int, val height: Int, gamma22: Boolean) {
     private val accV = FloatArray(cw * ch)
     private val cntC = ShortArray(cw * ch)
 
-    private var refY: ByteArray? = null
-    private var refPyr: List<Level>? = null
-
     var frames = 0
+        private set
+    var skipped = 0
         private set
     var lastTransform = Transform(0f, 0f, 0f)
         private set
 
-    /** Максимальные смещения за всю серию - по ним считаем обрезку. */
     private var maxShift = 0f
     private var maxAngle = 0f
+
+    class Transform(val tx: Float, val ty: Float, val angle: Float)
 
     private val threads = max(2, min(8, Runtime.getRuntime().availableProcessors()))
     private val pool: ExecutorService = Executors.newFixedThreadPool(threads) { r ->
@@ -53,328 +53,237 @@ class LongExposure(val width: Int, val height: Int, gamma22: Boolean) {
         if (gamma22) v.toDouble().pow(2.2).toFloat()
         else if (v <= 0.04045f) v / 12.92f else ((v + 0.055) / 1.055).pow(2.4).toFloat()
     }
-    private val gamma22 = gamma22
 
-    /** Кадр = поворот на angle (рад) вокруг центра + сдвиг (tx, ty), в координатах кадра. */
-    class Transform(val tx: Float, val ty: Float, val angle: Float)
+    // ---------- Опорный кадр ----------
 
-    private class Level(val w: Int, val h: Int, val data: ByteArray, val median: Int)
+    private val DS = 4                  // уменьшение для грубого поиска
+    private val COARSE = 512            // окно грубого поиска (в уменьшенных пикселях)
+    private val FINE = 256              // окно точного поиска (полное разрешение)
+    private val fftC = Fft2(COARSE)
+    private val fftF = Fft2(FINE)
+
+    private var refSmall: ByteArray? = null
+    private var smallW = 0
+    private var smallH = 0
+    private var refCoarseSpec: Pair<FloatArray, FloatArray>? = null
+    private val refFineSpec = arrayOfNulls<Pair<FloatArray, FloatArray>>(5)
+    private val pcx = IntArray(5)
+    private val pcy = IntArray(5)
 
     // ---------- Добавление ----------
 
-    fun add(frame: Frame) {
+    /** true - кадр добавлен, false - пропущен (не удалось уверенно выровнять). */
+    fun add(frame: Frame): Boolean {
         require(frame.width == width && frame.height == height)
-        val t: Transform
-        if (refY == null) {
-            refY = frame.y
-            refPyr = pyramid(frame.y)
-            t = Transform(0f, 0f, 0f)
-        } else {
-            t = estimate(frame.y)
-            maxShift = max(maxShift, max(abs(t.tx), abs(t.ty)))
-            maxAngle = max(maxAngle, abs(t.angle))
+        if (refSmall == null) {
+            initRef(frame.y)
+            lastTransform = Transform(0f, 0f, 0f)
+            accumulate(frame, lastTransform)
+            frames++
+            return true
+        }
+        val t = estimate(frame.y)
+        if (t == null) {
+            skipped++
+            return false
         }
         lastTransform = t
+        maxShift = max(maxShift, max(abs(t.tx), abs(t.ty)))
+        maxAngle = max(maxAngle, abs(t.angle))
         accumulate(frame, t)
         frames++
+        return true
     }
 
-    // ---------- Оценка движения ----------
-
-    private fun estimate(y: ByteArray): Transform {
-        val pyr = pyramid(y)
-        var (gx, gy) = globalShift(refPyr!!, pyr)
-        // Рука движется плавно: сравниваем с положением прошлого кадра и берём лучшее.
-        if (pyr.size > 1) {
-            val px0 = (lastTransform.tx / 2).toInt()
-            val py0 = (lastTransform.ty / 2).toInt()
-            val a = xor(refPyr!![1], pyr[1], gx / 2, gy / 2)
-            var bestPrev = Long.MAX_VALUE
-            var bx = px0; var by = py0
-            for (oy in -2..2) for (ox in -2..2) {
-                val c = xor(refPyr!![1], pyr[1], px0 + ox, py0 + oy)
-                if (c < bestPrev) { bestPrev = c; bx = px0 + ox; by = py0 + oy }
+    private fun downscale(y: ByteArray): ByteArray {
+        smallW = width / DS
+        smallH = height / DS
+        val out = ByteArray(smallW * smallH)
+        parallel(smallH) { a, b ->
+            for (sy in a until b) for (sx in 0 until smallW) {
+                var sum = 0
+                val y0 = sy * DS
+                val x0 = sx * DS
+                for (yy in y0 until y0 + DS) {
+                    val r = yy * width
+                    for (xx in x0 until x0 + DS) sum += y[r + xx].toInt() and 0xFF
+                }
+                out[sy * smallW + sx] = (sum / (DS * DS)).toByte()
             }
-            if (bestPrev < a) { gx = bx * 2; gy = by * 2 }
         }
-        // Уточняем сдвиг в 4 участках кадра -> получаем поворот.
-        val rp = refPyr!!
-        val px = intArrayOf(width / 4, width * 3 / 4, width / 4, width * 3 / 4)
-        val py = intArrayOf(height / 4, height / 4, height * 3 / 4, height * 3 / 4)
-        val tasks = (0 until 4).map { i -> Callable { patchShift(rp, pyr, px[i], py[i], gx, gy) } }
+        return out
+    }
+
+    private fun initRef(y: ByteArray) {
+        val small = downscale(y)
+        refSmall = small
+        val cs = min(COARSE, min(smallW, smallH))
+        refCoarseSpec = spectrum(small, smallW, smallH, (smallW - cs) / 2, (smallH - cs) / 2, fftC)
+        // 5 участков: 4 по углам (на 1/4 от краёв) и центр
+        val xs = intArrayOf(width / 4, width * 3 / 4, width / 4, width * 3 / 4, width / 2)
+        val ys = intArrayOf(height / 4, height / 4, height * 3 / 4, height * 3 / 4, height / 2)
+        for (i in 0 until 5) {
+            pcx[i] = xs[i]; pcy[i] = ys[i]
+            refFineSpec[i] = spectrum(y, width, height, xs[i] - FINE / 2, ys[i] - FINE / 2, fftF)
+        }
+    }
+
+    /** Окно n x n из картинки: минус среднее, окно Ханна, -> спектр. */
+    private fun spectrum(img: ByteArray, w: Int, h: Int, x0: Int, y0: Int, fft: Fft2): Pair<FloatArray, FloatArray> {
+        val sz = fft.n
+        val re = FloatArray(sz * sz)
+        val im = FloatArray(sz * sz)
+        var sum = 0.0
+        for (y in 0 until sz) {
+            val yy = (y0 + y).coerceIn(0, h - 1)
+            for (x in 0 until sz) {
+                val xx = (x0 + x).coerceIn(0, w - 1)
+                // корень сжимает яркие огни, чтобы они не забивали всё остальное
+                val v = sqrt((img[yy * w + xx].toInt() and 0xFF).toFloat())
+                re[y * sz + x] = v
+                sum += v
+            }
+        }
+        val mean = (sum / (sz * sz)).toFloat()
+        for (y in 0 until sz) for (x in 0 until sz) {
+            val k = y * sz + x
+            re[k] = (re[k] - mean) * fft.hann[x] * fft.hann[y]
+        }
+        fft.transform(re, im, false)
+        return re to im
+    }
+
+    /**
+     * Фазовая корреляция: сдвиг (dx, dy) картинки B относительно A и уверенность
+     * (во сколько раз пик выше «шумового фона» поверхности корреляции).
+     * Высокие частоты приглушаются - в тёмных кадрах там один шум.
+     */
+    private fun phaseCorr(a: Pair<FloatArray, FloatArray>, b: Pair<FloatArray, FloatArray>, fft: Fft2): FloatArray {
+        val sz = fft.n
+        val re = FloatArray(sz * sz)
+        val im = FloatArray(sz * sz)
+        val ar = a.first; val ai = a.second; val br = b.first; val bi = b.second
+        val lp = fft.lowpass
+        for (k in 0 until sz * sz) {
+            // conj(A) * B, нормированное, с низкочастотным весом
+            val r = ar[k] * br[k] + ai[k] * bi[k]
+            val i = ar[k] * bi[k] - ai[k] * br[k]
+            val m = sqrt(r * r + i * i) + 1e-6f
+            val wgt = lp[k] / m
+            re[k] = r * wgt
+            im[k] = i * wgt
+        }
+        fft.transform(re, im, true)
+        var best = -Float.MAX_VALUE; var bx = 0; var by = 0
+        for (k in 0 until sz * sz) if (re[k] > best) { best = re[k]; bx = k % sz; by = k / sz }
+        // Фон: среднее и разброс вне окрестности пика
+        var sum = 0.0; var sum2 = 0.0; var cnt = 0
+        var k = 0
+        while (k < sz * sz) {
+            val x = k % sz; val y = k / sz
+            var ddx = abs(x - bx); if (ddx > sz / 2) ddx = sz - ddx
+            var ddy = abs(y - by); if (ddy > sz / 2) ddy = sz - ddy
+            if (ddx > 6 || ddy > 6) { val v = re[k].toDouble(); sum += v; sum2 += v * v; cnt++ }
+            k += 3
+        }
+        val mean = sum / cnt
+        val std = sqrt(max(1e-12, sum2 / cnt - mean * mean))
+        val psr = ((best - mean) / std).toFloat()
+
+        fun at(x: Int, y: Int) = re[((y + sz) % sz) * sz + (x + sz) % sz]
+        var fx = bx.toFloat(); var fy = by.toFloat()
+        val l = at(bx - 1, by); val r = at(bx + 1, by)
+        var d = l - 2 * best + r
+        if (d < 0) fx += ((l - r) / (2 * d)).coerceIn(-0.5f, 0.5f)
+        val u = at(bx, by - 1); val dn = at(bx, by + 1)
+        d = u - 2 * best + dn
+        if (d < 0) fy += ((u - dn) / (2 * d)).coerceIn(-0.5f, 0.5f)
+        if (fx > sz / 2) fx -= sz
+        if (fy > sz / 2) fy -= sz
+        return floatArrayOf(fx, fy, psr)
+    }
+
+    private fun estimate(y: ByteArray): Transform? {
+        // 1. Грубо: уменьшенный кадр, центральное окно
+        val small = downscale(y)
+        val cs = min(COARSE, min(smallW, smallH))
+        val spec = spectrum(small, smallW, smallH, (smallW - cs) / 2, (smallH - cs) / 2, fftC)
+        val c = phaseCorr(refCoarseSpec!!, spec, fftC)
+        val prev = lastTransform
+        val gx: Float
+        val gy: Float
+        if (c[2] >= PSR_OK) {
+            gx = c[0] * DS; gy = c[1] * DS
+        } else {
+            // Не нашли - пробуем от положения прошлого кадра (рука движется плавно).
+            gx = prev.tx; gy = prev.ty
+        }
+
+        // 2. Точно: 5 участков полного разрешения, с учётом прошлого поворота
+        val cx = width / 2f; val cy = height / 2f
+        val ca = cos(prev.angle); val sa = sin(prev.angle)
+        val tasks = (0 until 5).map { i ->
+            Callable {
+                val qx = pcx[i] - cx; val qy = pcy[i] - cy
+                val pdx = (ca * qx - sa * qy - qx + gx).toInt()
+                val pdy = (sa * qx + ca * qy - qy + gy).toInt()
+                val sp = spectrum(y, width, height, pcx[i] + pdx - FINE / 2, pcy[i] + pdy - FINE / 2, fftF)
+                val r = phaseCorr(refFineSpec[i]!!, sp, fftF)
+                floatArrayOf(pdx + r[0], pdy + r[1], r[2])
+            }
+        }
         val res = pool.invokeAll(tasks).map { it.get() }
-        val cx = width / 2f
-        val cy = height / 2f
-        var sdx = 0f; var sdy = 0f; var num = 0f; var den = 0f; var k = 0
-        val good = res.withIndex().filter { it.value != null }
-        if (good.size < 3) return Transform(gx.toFloat(), gy.toFloat(), 0f)
-        for ((i, r) in good) {
-            sdx += r!!.first; sdy += r.second; k++
+        val valid = (0 until 5).filter { res[it][2] >= PSR_OK }.toMutableList()
+
+        // 3. Подгонка: сдвиг + поворот; выбрасываем участок, который не согласуется с остальными.
+        while (true) {
+            if (valid.size >= 3) {
+                val t = fit(valid, res, cx, cy)
+                var worst = -1; var worstErr = 0f
+                for (i in valid) {
+                    val qx = pcx[i] - cx; val qy = pcy[i] - cy
+                    val px = cos(t.angle) * qx - sin(t.angle) * qy - qx + t.tx
+                    val py = sin(t.angle) * qx + cos(t.angle) * qy - qy + t.ty
+                    val e = abs(px - res[i][0]) + abs(py - res[i][1])
+                    if (e > worstErr) { worstErr = e; worst = i }
+                }
+                if (worstErr <= 3f) return t
+                valid.remove(worst)
+                continue
+            }
+            if (valid.size >= 1) {
+                // Мало опорных участков: только сдвиг, поворот прежний. Участки должны согласоваться.
+                var sx = 0f; var sy = 0f
+                for (i in valid) {
+                    val qx = pcx[i] - cx; val qy = pcy[i] - cy
+                    sx += res[i][0] - (ca * qx - sa * qy - qx)
+                    sy += res[i][1] - (sa * qx + ca * qy - qy)
+                }
+                val tx = sx / valid.size; val ty = sy / valid.size
+                val consistent = valid.all { i ->
+                    val qx = pcx[i] - cx; val qy = pcy[i] - cy
+                    abs(ca * qx - sa * qy - qx + tx - res[i][0]) + abs(sa * qx + ca * qy - qy + ty - res[i][1]) <= 3f
+                }
+                if (consistent && (valid.size >= 2 || res[valid[0]][2] >= PSR_STRONG)) return Transform(tx, ty, prev.angle)
+            }
+            return null
         }
-        val mdx = sdx / k
-        val mdy = sdy / k
-        var mpx = 0f; var mpy = 0f
-        for ((i, _) in good) { mpx += px[i] - cx; mpy += py[i] - cy }
-        mpx /= k; mpy /= k
-        for ((i, r) in good) {
-            val qx = px[i] - cx - mpx
-            val qy = py[i] - cy - mpy
-            val dx = r!!.first - mdx
-            val dy = r.second - mdy
+    }
+
+    private fun fit(ids: List<Int>, res: List<FloatArray>, cx: Float, cy: Float): Transform {
+        var mdx = 0f; var mdy = 0f; var mpx = 0f; var mpy = 0f
+        for (i in ids) { mdx += res[i][0]; mdy += res[i][1]; mpx += pcx[i] - cx; mpy += pcy[i] - cy }
+        val k = ids.size.toFloat()
+        mdx /= k; mdy /= k; mpx /= k; mpy /= k
+        var num = 0f; var den = 0f
+        for (i in ids) {
+            val qx = pcx[i] - cx - mpx; val qy = pcy[i] - cy - mpy
+            val dx = res[i][0] - mdx; val dy = res[i][1] - mdy
             num += -qy * dx + qx * dy
             den += qx * qx + qy * qy
         }
-        val angle = if (den > 0f) (num / den).coerceIn(-0.05f, 0.05f) else 0f
-        // Сдвиг в центре кадра = средний сдвиг участков с поправкой на поворот их центра масс.
-        val tx = mdx - (-angle * mpy)
-        val ty = mdy - (angle * mpx)
-        return refine(y, Transform(tx, ty, angle))
-    }
-
-    /**
-     * Точная подгонка сдвига и поворота по яркости (Лукас-Канаде, 3 параметра).
-     * Работает в 5 участках кадра, пересвет и движущиеся объекты отбрасываются.
-     */
-    private fun refine(y: ByteArray, start: Transform): Transform {
-        val ref = refY ?: return start
-        val half = min(192, min(width, height) / 8)
-        val cxs = intArrayOf(width / 4, width * 3 / 4, width / 4, width * 3 / 4, width / 2)
-        val cys = intArrayOf(height / 4, height / 4, height * 3 / 4, height * 3 / 4, height / 2)
-        val cx = width / 2f; val cy = height / 2f
-        var tx = start.tx; var ty = start.ty; var a = start.angle
-        for (iter in 0 until 5) {
-            val cs = cos(a); val sn = sin(a)
-            // Нормальные уравнения 3x3, суммы по всем участкам параллельно.
-            val parts = (0 until 5).map { p -> Callable {
-                val m = DoubleArray(9 + 3)
-                var yy = cys[p] - half
-                while (yy < cys[p] + half) {
-                    if (yy in 1 until height - 1) {
-                        var xx = cxs[p] - half
-                        while (xx < cxs[p] + half) {
-                            if (xx in 1 until width - 1) {
-                                val o = yy * width + xx
-                                val r0 = ref[o].toInt() and 0xFF
-                                if (r0 in 6..249) {
-                                    val qx = xx - cx; val qy = yy - cy
-                                    val fx = cs * qx - sn * qy + cx + tx
-                                    val fy = sn * qx + cs * qy + cy + ty
-                                    val ix = fx.toInt(); val iy = fy.toInt()
-                                    if (fx >= 0f && fy >= 0f && ix < width - 1 && iy < height - 1) {
-                                        val ax = fx - ix; val ay = fy - iy
-                                        val k = iy * width + ix
-                                        val v = ((y[k].toInt() and 0xFF) * (1 - ax) + (y[k + 1].toInt() and 0xFF) * ax) * (1 - ay) +
-                                            ((y[k + width].toInt() and 0xFF) * (1 - ax) + (y[k + width + 1].toInt() and 0xFF) * ax) * ay
-                                        val res = v - r0
-                                        if (abs(res) < 40f) {
-                                            val gx = ((ref[o + 1].toInt() and 0xFF) - (ref[o - 1].toInt() and 0xFF)) * 0.5f
-                                            val gy = ((ref[o + width].toInt() and 0xFF) - (ref[o - width].toInt() and 0xFF)) * 0.5f
-                                            val j0 = gx.toDouble(); val j1 = gy.toDouble()
-                                            val j2 = (gx * -qy + gy * qx).toDouble()
-                                            m[0] += j0 * j0; m[1] += j0 * j1; m[2] += j0 * j2
-                                            m[4] += j1 * j1; m[5] += j1 * j2; m[8] += j2 * j2
-                                            m[9] += j0 * res; m[10] += j1 * res; m[11] += j2 * res
-                                        }
-                                    }
-                                }
-                            }
-                            xx += 2
-                        }
-                    }
-                    yy += 2
-                }
-                m
-            } }
-            val m = DoubleArray(12)
-            for (f in pool.invokeAll(parts)) { val v = f.get(); for (i in 0 until 12) m[i] += v[i] }
-            m[3] = m[1]; m[6] = m[2]; m[7] = m[5]
-            val d = solve3(m) ?: return start
-            tx -= d[0].toFloat(); ty -= d[1].toFloat(); a -= d[2].toFloat()
-            if (abs(d[0]) < 0.02 && abs(d[1]) < 0.02) break
-        }
-        // Если уточнение «уехало» далеко - не доверяем ему.
-        if (abs(tx - start.tx) > 6f || abs(ty - start.ty) > 6f || abs(a - start.angle) > 0.01f) return start
-        return Transform(tx, ty, a)
-    }
-
-    private fun solve3(m: DoubleArray): DoubleArray? {
-        val a = m[0]; val b = m[1]; val c = m[2]; val d = m[3]; val e = m[4]; val f = m[5]
-        val g = m[6]; val h = m[7]; val i = m[8]
-        val det = a * (e * i - f * h) - b * (d * i - f * g) + c * (d * h - e * g)
-        if (abs(det) < 1e-9) return null
-        val r0 = m[9]; val r1 = m[10]; val r2 = m[11]
-        val x = (r0 * (e * i - f * h) - b * (r1 * i - f * r2) + c * (r1 * h - e * r2)) / det
-        val yv = (a * (r1 * i - f * r2) - r0 * (d * i - f * g) + c * (d * r2 - r1 * g)) / det
-        val z = (a * (e * r2 - r1 * h) - b * (d * r2 - r1 * g) + r0 * (d * h - e * g)) / det
-        return doubleArrayOf(x, yv, z)
-    }
-
-    private fun pyramid(y: ByteArray): List<Level> {
-        val levels = ArrayList<Level>()
-        var w = width; var h = height; var src = y
-        levels.add(Level(w, h, src, median(src)))
-        while (min(w, h) > 64) {
-            val nw = w / 2; val nh = h / 2
-            val dst = ByteArray(nw * nh)
-            val s = src; val sw = w
-            parallel(nh) { a, b ->
-                for (yy in a until b) {
-                    val r0 = yy * 2 * sw; val r1 = r0 + sw; val o = yy * nw
-                    for (xx in 0 until nw) {
-                        val x2 = xx * 2
-                        val sum = (s[r0 + x2].toInt() and 0xFF) + (s[r0 + x2 + 1].toInt() and 0xFF) +
-                            (s[r1 + x2].toInt() and 0xFF) + (s[r1 + x2 + 1].toInt() and 0xFF)
-                        dst[o + xx] = (sum shr 2).toByte()
-                    }
-                }
-            }
-            levels.add(Level(nw, nh, dst, median(dst)))
-            src = dst; w = nw; h = nh
-        }
-        return levels
-    }
-
-    private fun median(a: ByteArray): Int {
-        val hist = IntArray(256)
-        val step = max(1, a.size / 200_000)
-        var cnt = 0; var i = 0
-        while (i < a.size) { hist[a[i].toInt() and 0xFF]++; cnt++; i += step }
-        var s = 0
-        for (v in 0 until 256) { s += hist[v]; if (s >= cnt / 2) return v }
-        return 128
-    }
-
-    /** Грубый общий сдвиг по пирамиде (без полного разрешения). */
-    private fun globalShift(ref: List<Level>, pyr: List<Level>): Pair<Int, Int> {
-        var dx = 0; var dy = 0
-        for (li in pyr.indices.reversed()) {
-            if (li < pyr.size - 1) { dx *= 2; dy *= 2 }
-            if (li == 0) break
-            var best = Long.MAX_VALUE; var bx = dx; var by = dy
-            for (oy in -1..1) for (ox in -1..1) {
-                val c = xor(ref[li], pyr[li], dx + ox, dy + oy)
-                if (c < best) { best = c; bx = dx + ox; by = dy + oy }
-            }
-            dx = bx; dy = by
-        }
-        val lim = min(width, height) / 5
-        return dx.coerceIn(-lim, lim) to dy.coerceIn(-lim, lim)
-    }
-
-    private fun xor(a: Level, b: Level, dx: Int, dy: Int): Long {
-        val w = a.w; val h = a.h
-        val x0 = max(0, -dx); val x1 = min(w, w - dx)
-        val y0 = max(0, -dy); val y1 = min(h, h - dy)
-        if (x1 <= x0 || y1 <= y0) return Long.MAX_VALUE
-        val step = if (w * h > 600_000) 2 else 1
-        val ma = a.median; val mb = b.median
-        var count = 0L; var total = 0L
-        var y = y0
-        while (y < y1) {
-            val ra = y * w; val rb = (y + dy) * w + dx
-            var x = x0
-            while (x < x1) {
-                val va = a.data[ra + x].toInt() and 0xFF
-                val vb = b.data[rb + x].toInt() and 0xFF
-                if (abs(va - ma) > 4 && abs(vb - mb) > 4) {
-                    total++
-                    if ((va > ma) != (vb > mb)) count++
-                }
-                x += step
-            }
-            y += step
-        }
-        if (total < 500) return Long.MAX_VALUE
-        return count * 1_000_000L / total
-    }
-
-    /** Доля несовпадающих бит в прямоугольнике (координаты в уровне a), со сдвигом (dx,dy). */
-    private fun regionScore(a: Level, b: Level, x0: Int, y0: Int, x1: Int, y1: Int, dx: Int, dy: Int, step: Int, ma: Int, mb: Int): Long {
-        val w = a.w; val h = a.h
-        val xs = max(max(0, x0), -dx); val xe = min(min(w, x1), w - dx)
-        val ys = max(max(0, y0), -dy); val ye = min(min(h, y1), h - dy)
-        if (xe <= xs || ye <= ys) return Long.MAX_VALUE
-        var count = 0L; var total = 0L
-        var y = ys
-        while (y < ye) {
-            val ra = y * w; val rb = (y + dy) * w + dx
-            var x = xs
-            while (x < xe) {
-                val va = a.data[ra + x].toInt() and 0xFF
-                val vb = b.data[rb + x].toInt() and 0xFF
-                if (abs(va - ma) > 4 && abs(vb - mb) > 4) {
-                    total++
-                    if ((va > ma) != (vb > mb)) count++
-                }
-                x += step
-            }
-            y += step
-        }
-        if (total < 400) return Long.MAX_VALUE
-        return count * 1_000_000L / total
-    }
-
-    private fun levelMedian(l: Level, x0: Int, y0: Int, x1: Int, y1: Int): Int {
-        val hist = IntArray(256); var cnt = 0
-        val st = max(1, (x1 - x0) / 64)
-        var y = max(0, y0)
-        while (y < min(l.h, y1)) {
-            var x = max(0, x0)
-            while (x < min(l.w, x1)) { hist[l.data[y * l.w + x].toInt() and 0xFF]++; cnt++; x += st }
-            y += st
-        }
-        if (cnt == 0) return 128
-        var s = 0
-        for (v in 0 until 256) { s += hist[v]; if (s >= cnt / 2) return v }
-        return 128
-    }
-
-    /**
-     * Точный сдвиг участка вокруг (px,py): сначала грубо на уменьшенной копии (широкое окно),
-     * потом на полном разрешении + субпиксель. null - участок без текстуры.
-     */
-    private fun patchShift(ref: List<Level>, pyr: List<Level>, px: Int, py: Int, gx: Int, gy: Int): Pair<Float, Float>? {
-        val L = min(2, ref.size - 1)
-        val sc = 1 shl L
-        val ra = ref[L]; val fb = pyr[L]
-        val half = min(192, min(width, height) / 8)
-        val hx0 = (px - half) / sc; val hx1 = (px + half) / sc
-        val hy0 = (py - half) / sc; val hy1 = (py + half) / sc
-        val ma = levelMedian(ra, hx0, hy0, hx1, hy1)
-        val mb = levelMedian(fb, hx0 + gx / sc, hy0 + gy / sc, hx1 + gx / sc, hy1 + gy / sc)
-        var best = Long.MAX_VALUE; var cx = gx / sc; var cy = gy / sc
-        val r1 = 10
-        for (oy in -r1..r1) for (ox in -r1..r1) {
-            val c = regionScore(ra, fb, hx0, hy0, hx1, hy1, gx / sc + ox, gy / sc + oy, 1, ma, mb)
-            if (c < best) { best = c; cx = gx / sc + ox; cy = gy / sc + oy }
-        }
-        if (best == Long.MAX_VALUE || best > 350_000) return null
-
-        // Полное разрешение
-        val a0 = ref[0]; val b0 = pyr[0]
-        val x0 = px - half; val x1 = px + half; val y0 = py - half; val y1 = py + half
-        val m0 = levelMedian(a0, x0, y0, x1, y1)
-        val m1 = levelMedian(b0, x0 + cx * sc, y0 + cy * sc, x1 + cx * sc, y1 + cy * sc)
-        val r = sc + 1
-        val scores = HashMap<Long, Long>()
-        best = Long.MAX_VALUE
-        var bx = cx * sc; var by = cy * sc
-        for (oy in -r..r) for (ox in -r..r) {
-            val dx = cx * sc + ox; val dy = cy * sc + oy
-            val c = regionScore(a0, b0, x0, y0, x1, y1, dx, dy, 2, m0, m1)
-            if (c == Long.MAX_VALUE) continue
-            scores[(dx.toLong() shl 32) or (dy.toLong() and 0xFFFFFFFFL)] = c
-            if (c < best) { best = c; bx = dx; by = dy }
-        }
-        if (best == Long.MAX_VALUE || best > 300_000) return null
-        fun s(x: Int, y: Int) = scores[(x.toLong() shl 32) or (y.toLong() and 0xFFFFFFFFL)]?.toFloat()
-        var fx = bx.toFloat(); var fy = by.toFloat()
-        val c0 = best.toFloat()
-        val l = s(bx - 1, by); val rr = s(bx + 1, by)
-        if (l != null && rr != null) { val d = l - 2 * c0 + rr; if (d > 0) fx += ((l - rr) / (2 * d)).coerceIn(-0.5f, 0.5f) }
-        val u = s(bx, by - 1); val dd = s(bx, by + 1)
-        if (u != null && dd != null) { val d = u - 2 * c0 + dd; if (d > 0) fy += ((u - dd) / (2 * d)).coerceIn(-0.5f, 0.5f) }
-        return fx to fy
+        val a = if (den > 0f) (num / den).coerceIn(-0.06f, 0.06f) else 0f
+        return Transform(mdx + a * mpy, mdy - a * mpx, a)
     }
 
     // ---------- Накопление ----------
@@ -393,7 +302,6 @@ class LongExposure(val width: Int, val height: Int, gamma22: Boolean) {
         val fy = f.y
         parallel(height) { a, b ->
             for (y in a until b) {
-                // src = R*(p - c) + c + t
                 val ry = y - cy
                 var sx = -sn * ry + cx + t.tx - cs * cx
                 var sy = cs * ry + cy + t.ty - sn * cx
@@ -433,86 +341,138 @@ class LongExposure(val width: Int, val height: Int, gamma22: Boolean) {
 
     // ---------- Результат ----------
 
-    /** Область, покрытая всеми кадрами (с запасом), чётные координаты. */
     fun cropRect(): IntArray {
         val diag = sqrt((width * width + height * height).toFloat()) / 2
         val m = (maxShift + maxAngle * diag + 4).toInt()
-        val mx = min(m, width * 15 / 100) and 1.inv()
-        val my = min(m, height * 15 / 100) and 1.inv()
+        val mx = min(m, width * 20 / 100) and 1.inv()
+        val my = min(m, height * 20 / 100) and 1.inv()
         return intArrayOf(mx, my, (width - mx) and 1.inv(), (height - my) and 1.inv())
     }
 
-    private val enc = ByteArray(4097) { i ->
-        val v = i / 4096f
-        val s = if (gamma22) v.toDouble().pow(1 / 2.2).toFloat()
-        else if (v <= 0.0031308f) v * 12.92f else (1.055f * v.toDouble().pow(1 / 2.4).toFloat() - 0.055f)
-        (s * 255f + 0.5f).toInt().coerceIn(0, 255).toByte()
-    }
-
-    /** Цвет пикселя (x,y) в гамме 0..255: r,g,b в out. */
-    private fun rgb8(x: Int, y: Int, out: IntArray) {
-        val o = y * width + x
-        val c = cntY[o].toInt()
-        val yl = if (c > 0) accY[o] / c else 0f
-        val yv = (enc[(yl.coerceIn(0f, 1f) * 4096f).toInt()].toInt() and 0xFF).toFloat()
-        val co = min(y shr 1, ch - 1) * cw + min(x shr 1, cw - 1)
-        val cc = cntC[co].toInt()
-        val u = if (cc > 0) accU[co] / cc - 128f else 0f
-        val v = if (cc > 0) accV[co] / cc - 128f else 0f
-        out[0] = (yv + 1.402f * v).toInt().coerceIn(0, 255)
-        out[1] = (yv - 0.344136f * u - 0.714136f * v).toInt().coerceIn(0, 255)
-        out[2] = (yv + 1.772f * u).toInt().coerceIn(0, 255)
-    }
-
-    fun render(rotation: Int): Bitmap {
+    /** Обрезанное линейное RGB для «проявки» (StackMerger). Возвращает (данные, ширина, высота). */
+    fun toLinear(): Triple<FloatArray, Int, Int> {
         val c = cropRect()
         val w = c[2] - c[0]; val h = c[3] - c[1]
-        val rot = rotation == 90 || rotation == 270
-        val outW = if (rot) h else w
-        val outH = if (rot) w else h
-        val bmp = Bitmap.createBitmap(outW, outH, Bitmap.Config.ARGB_8888)
-        parallel(outH) { a, b ->
-            val row = IntArray(outW)
-            val px = IntArray(3)
-            for (oy in a until b) {
-                for (ox in 0 until outW) {
-                    val x: Int; val y: Int
-                    when (rotation) {
-                        90 -> { x = oy; y = h - 1 - ox }
-                        180 -> { x = w - 1 - ox; y = h - 1 - oy }
-                        270 -> { x = w - 1 - oy; y = ox }
-                        else -> { x = ox; y = oy }
-                    }
-                    rgb8(x + c[0], y + c[1], px)
-                    row[ox] = (0xFF shl 24) or (px[0] shl 16) or (px[1] shl 8) or px[2]
-                }
-                synchronized(bmp) { bmp.setPixels(row, 0, outW, 0, oy, outW, 1) }
-            }
+        val out = FloatArray(w * h * 3)
+        // Линейное <-> гамма через таблицы с интерполяцией.
+        val encN = 4096
+        val enc = FloatArray(encN + 1) { i ->
+            val v = i / encN.toFloat()
+            val s = if (gamma22) v.toDouble().pow(1 / 2.2).toFloat()
+            else if (v <= 0.0031308f) v * 12.92f else (1.055f * v.toDouble().pow(1 / 2.4).toFloat() - 0.055f)
+            s * 255f
         }
-        return bmp
-    }
-
-    fun writeDng(out: OutputStream, orientation: Int, make: String, model: String) {
-        val c = cropRect()
-        val w = c[2] - c[0]; val h = c[3] - c[1]
-        val px = IntArray(3)
-        LinearDng.write(BufferedOutputStream(out, 1 shl 20), w, h, orientation, 0.0, make, model) { y, row ->
-            var o = 0
-            for (x in 0 until w) {
-                rgb8(x + c[0], y + c[1], px)
-                for (k in 0 until 3) {
-                    val v = (lin[px[k]] * 65535f + 0.5f).toInt().coerceIn(0, 65535)
-                    row[o++] = (v and 0xFF).toByte()
-                    row[o++] = (v shr 8).toByte()
+        val dec = FloatArray(encN + 1) { i ->
+            val v = i / encN.toFloat()
+            if (gamma22) v.toDouble().pow(2.2).toFloat()
+            else if (v <= 0.04045f) v / 12.92f else ((v + 0.055) / 1.055).pow(2.4).toFloat()
+        }
+        fun lut(t: FloatArray, v: Float): Float {
+            val f = v.coerceIn(0f, 1f) * encN
+            val i = min(f.toInt(), encN - 1)
+            val a = f - i
+            return t[i] * (1 - a) + t[i + 1] * a
+        }
+        parallel(h) { a, b ->
+            for (yy in a until b) {
+                val y = yy + c[1]
+                for (xx in 0 until w) {
+                    val x = xx + c[0]
+                    val o = y * width + x
+                    val cnt = cntY[o].toInt()
+                    val yl = if (cnt > 0) accY[o] / cnt else 0f
+                    val yv = lut(enc, yl)
+                    val co = min(y shr 1, ch - 1) * cw + min(x shr 1, cw - 1)
+                    val cc = cntC[co].toInt()
+                    val u = if (cc > 0) accU[co] / cc - 128f else 0f
+                    val v = if (cc > 0) accV[co] / cc - 128f else 0f
+                    val k = (yy * w + xx) * 3
+                    out[k] = lut(dec, (yv + 1.402f * v) / 255f)
+                    out[k + 1] = lut(dec, (yv - 0.344136f * u - 0.714136f * v) / 255f)
+                    out[k + 2] = lut(dec, (yv + 1.772f * u) / 255f)
                 }
             }
         }
+        return Triple(out, w, h)
     }
-
-    /** Для проверки без камеры. */
-    fun pixel(x: Int, y: Int): IntArray = IntArray(3).also { rgb8(x, y, it) }
 
     fun release() {
         pool.shutdownNow()
+    }
+
+    companion object {
+        /** Пик выше фона в столько «сигм» - совпадение уверенное. */
+        private const val PSR_OK = 10f
+        private const val PSR_STRONG = 16f
+    }
+}
+
+/** Двумерное БПФ размера n x n (n - степень двойки). */
+class Fft2(val n: Int) {
+    private val logN = Integer.numberOfTrailingZeros(n)
+    private val cosT = FloatArray(n / 2) { cos(2 * PI * it / n).toFloat() }
+    private val sinT = FloatArray(n / 2) { sin(2 * PI * it / n).toFloat() }
+    private val rev = IntArray(n) { Integer.reverse(it) ushr (32 - logN) }
+    val hann = FloatArray(n) { (0.5 - 0.5 * cos(2 * PI * it / (n - 1))).toFloat() }
+
+    /** Гауссов низкочастотный вес в частотной области (σ = n/10). */
+    val lowpass = FloatArray(n * n) { k ->
+        var fx = k % n; var fy = k / n
+        if (fx > n / 2) fx -= n
+        if (fy > n / 2) fy -= n
+        val s = n / 10.0
+        Math.exp(-(fx * fx + fy * fy) / (2 * s * s)).toFloat()
+    }
+
+    init { require(n > 1 && n and (n - 1) == 0) }
+
+    private fun fft1(re: FloatArray, im: FloatArray, inverse: Boolean) {
+        for (i in 0 until n) {
+            val j = rev[i]
+            if (j > i) {
+                var t = re[i]; re[i] = re[j]; re[j] = t
+                t = im[i]; im[i] = im[j]; im[j] = t
+            }
+        }
+        var size = 2
+        while (size <= n) {
+            val half = size / 2
+            val step = n / size
+            var start = 0
+            while (start < n) {
+                var k = 0
+                for (j in start until start + half) {
+                    val wr = cosT[k]
+                    val wi = if (inverse) sinT[k] else -sinT[k]
+                    val l = j + half
+                    val tr = re[l] * wr - im[l] * wi
+                    val ti = re[l] * wi + im[l] * wr
+                    re[l] = re[j] - tr; im[l] = im[j] - ti
+                    re[j] += tr; im[j] += ti
+                    k += step
+                }
+                start += size
+            }
+            size *= 2
+        }
+    }
+
+    fun transform(re: FloatArray, im: FloatArray, inverse: Boolean) {
+        val r = FloatArray(n)
+        val i = FloatArray(n)
+        for (y in 0 until n) {
+            System.arraycopy(re, y * n, r, 0, n); System.arraycopy(im, y * n, i, 0, n)
+            fft1(r, i, inverse)
+            System.arraycopy(r, 0, re, y * n, n); System.arraycopy(i, 0, im, y * n, n)
+        }
+        for (x in 0 until n) {
+            for (y in 0 until n) { r[y] = re[y * n + x]; i[y] = im[y * n + x] }
+            fft1(r, i, inverse)
+            for (y in 0 until n) { re[y * n + x] = r[y]; im[y * n + x] = i[y] }
+        }
+        if (inverse) {
+            val s = 1f / (n * n)
+            for (k in re.indices) { re[k] *= s; im[k] *= s }
+        }
     }
 }
