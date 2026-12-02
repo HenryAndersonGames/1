@@ -731,7 +731,7 @@ class MainActivity : Activity(), CameraController.Listener {
         sb.appendLine("Файлы: DCIM/RawCamera")
         sb.appendLine("Кнопки громкости тоже делают снимок.")
         AlertDialog.Builder(this)
-            .setTitle("Возможности камеры")
+            .setTitle("Возможности камеры (сборка ${appVersion()})")
             .setMessage(sb.toString())
             .setPositiveButton("OK", null)
             .setNeutralButton("Все камеры") { _, _ -> showDiagnostics() }
@@ -753,6 +753,10 @@ class MainActivity : Activity(), CameraController.Listener {
     }
 
     private fun yesNo(b: Boolean) = if (b) "да" else "нет"
+
+    private fun appVersion(): String = try {
+        packageManager.getPackageInfo(packageName, 0).versionName ?: "?"
+    } catch (_: Exception) { "?" }
 
     private fun toast(msg: String) = Toast.makeText(this, msg, Toast.LENGTH_SHORT).show()
 

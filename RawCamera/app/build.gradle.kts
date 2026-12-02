@@ -11,8 +11,10 @@ android {
         applicationId = "com.rawcam.app"
         minSdk = 29
         targetSdk = 35
-        versionCode = 1
-        versionName = "1.0"
+        // Номер сборки GitHub Actions - виден в «Инфо», чтобы понимать, какая версия установлена.
+        val build = (System.getenv("GITHUB_RUN_NUMBER") ?: "0").toInt()
+        versionCode = 1 + build
+        versionName = "1.$build"
     }
 
     signingConfigs {

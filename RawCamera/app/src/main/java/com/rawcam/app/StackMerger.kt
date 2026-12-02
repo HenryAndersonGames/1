@@ -331,7 +331,9 @@ class StackMerger(
      * пересветы, спасённые тёмными кадрами, мягко «укладываются» под белую точку,
      * яркие цвета в светах слегка обесцвечиваются (как на плёнке), лёгкая резкость.
      */
-    fun render(white: Float, rotation: Int, sharpen: Float = 0.35f): Bitmap {
+    fun render(white: Float, rotation: Int, sharpen: Float = 0.35f, gainLog2: Float = 0f): Bitmap {
+        val gain = 2.0.pow(gainLog2.toDouble()).toFloat()
+        val whiteG = white * gain
         val enc = ByteArray(4097) { i ->
             val v = i / 4096f
             val s = if (gamma22) v.toDouble().pow(1 / 2.2).toFloat()
@@ -342,8 +344,8 @@ class StackMerger(
         val outW = if (rot) height else width
         val outH = if (rot) width else height
         val bmp = Bitmap.createBitmap(outW, outH, Bitmap.Config.ARGB_8888)
-        val hdr = white > 1.02f
-        val w2 = white * white
+        val hdr = whiteG > 1.02f
+        val w2 = whiteG * whiteG
         fun lum(x: Int, y: Int): Float {
             val k = (y * width + x) * 3
             return 0.2126f * acc[k] + 0.7152f * acc[k + 1] + 0.0722f * acc[k + 2]
@@ -363,11 +365,11 @@ class StackMerger(
                     val k = (y * width + x) * 3
                     var r = acc[k]; var g = acc[k + 1]; var b = acc[k + 2]
                     val l = 0.2126f * r + 0.7152f * g + 0.0722f * b + 1e-6f
-                    var f = 1f
+                    var f = gain
                     // Резкость: усиливаем отличие от соседей (по яркости).
                     if (sharpen > 0f && x in 1 until width - 1 && y in 1 until height - 1) {
                         val avg = (lum(x - 1, y) + lum(x + 1, y) + lum(x, y - 1) + lum(x, y + 1)) * 0.25f
-                        f = max(0.5f, 1f + sharpen * (l - avg) / (l + 0.01f))
+                        f *= max(0.5f, 1f + sharpen * (l - avg) / (l + 0.01f))
                     }
                     // Света выше 1 (спасённые) - мягкое «плечо» до белой точки.
                     if (hdr) {
@@ -394,8 +396,8 @@ class StackMerger(
     }
 
     /** 16-битный линейный DNG (LinearRaw) - Lightroom открывает его как RAW. */
-    fun writeDng(out: OutputStream, white: Float, orientation: Int, make: String, model: String) {
-        val baseline = ln(white.toDouble()) / ln(2.0)
+    fun writeDng(out: OutputStream, white: Float, orientation: Int, make: String, model: String, extraEv: Float = 0f) {
+        val baseline = ln(white.toDouble()) / ln(2.0) + extraEv
         LinearDng.write(BufferedOutputStream(out, 1 shl 20), width, height, orientation, baseline, make, model) { y, row ->
             val scale = 65535f / white
             var k = y * width * 3

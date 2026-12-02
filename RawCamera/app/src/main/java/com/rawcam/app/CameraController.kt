@@ -46,6 +46,7 @@ import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
 import kotlin.math.abs
 import kotlin.math.ln
+import kotlin.math.max
 import kotlin.math.min
 import kotlin.math.pow
 import kotlin.math.roundToInt
@@ -975,14 +976,21 @@ class CameraController(
             if (preset.night) info.slowFpsRange?.let { b.set(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, it) }
         }
         if (toYuv) {
-            // Ночью - качественный шумодав камеры (кадров меньше, ISO выше), днём - лёгкий.
+            // Выдержка: шумодав камеры выключен - шум убирает само сложение десятков кадров,
+            // а детали не размазываются. Ночная серия - качественный шумодав, остальное - лёгкий.
             when {
+                preset.durationSec > 0 && CameraMetadata.NOISE_REDUCTION_MODE_OFF in info.nrModes ->
+                    b.set(CaptureRequest.NOISE_REDUCTION_MODE, CameraMetadata.NOISE_REDUCTION_MODE_OFF)
+                preset.durationSec > 0 && CameraMetadata.NOISE_REDUCTION_MODE_MINIMAL in info.nrModes ->
+                    b.set(CaptureRequest.NOISE_REDUCTION_MODE, CameraMetadata.NOISE_REDUCTION_MODE_MINIMAL)
                 preset.night && CameraMetadata.NOISE_REDUCTION_MODE_HIGH_QUALITY in info.nrModes ->
                     b.set(CaptureRequest.NOISE_REDUCTION_MODE, CameraMetadata.NOISE_REDUCTION_MODE_HIGH_QUALITY)
                 CameraMetadata.NOISE_REDUCTION_MODE_FAST in info.nrModes ->
                     b.set(CaptureRequest.NOISE_REDUCTION_MODE, CameraMetadata.NOISE_REDUCTION_MODE_FAST)
             }
-            if (CameraMetadata.EDGE_MODE_FAST in info.edgeModes) {
+            if (preset.durationSec > 0 && CameraMetadata.EDGE_MODE_OFF in info.edgeModes) {
+                b.set(CaptureRequest.EDGE_MODE, CameraMetadata.EDGE_MODE_OFF)
+            } else if (CameraMetadata.EDGE_MODE_FAST in info.edgeModes) {
                 b.set(CaptureRequest.EDGE_MODE, CameraMetadata.EDGE_MODE_FAST)
             }
             when (tm) {
@@ -1297,12 +1305,17 @@ class CameraController(
 
         val expUsed: Long
         val isoUsed: Int
+        // Ночная сцена? (по замеру автоматики в превью)
+        val nightScene = lastIso >= 800 || lastExp >= 50_000_000L
+        // Насколько кадры темнее нужного из-за предела ISO - компенсируем после сложения.
+        var deficitEv = 0f
         if (manualExposureUsable(info)) {
             val base = if (isManualExposure()) resolveManualExposure().let { it.first.toDouble() * it.second }
             else lastIso.toDouble() * lastExp * 2.0.pow(settings.ev * info.evStep.toDouble())
             val m = splitExposure(info, base, frameMax)
             expUsed = m.second
             isoUsed = m.first
+            deficitEv = max(0f, (ln(base / (m.first.toDouble() * m.second)) / ln(2.0)).toFloat())
             stackRequest(info, preset, tm, m, 0, false, true)?.let { s.setRepeatingRequest(it.build(), null, bg) }
         } else {
             expUsed = lastExp
@@ -1347,17 +1360,21 @@ class CameraController(
         // Та же «проявка», что и у серий: автоэкспозиция, сжатие светов, вытягивание теней.
         val dev = StackMerger(lw, lh, false, tm == Tonemap.GAMMA22, linear)
         val white = dev.whitePoint()
-        val bmp = dev.render(white, orientation)
+        // Осветление: недобор экспозиции + ночью ещё до +1.5 ступени (шума после сложения мало).
+        val extraEv = if (nightScene) min(1.5f, 0.5f * (ln(max(1, nFrames).toDouble()) / ln(2.0)).toFloat()) else 0f
+        val gainEv = min(4f, deficitEv + extraEv)
+        val bmp = dev.render(white, orientation, sharpen = 0.6f, gainLog2 = gainEv)
         val jpgUri = writeToMediaStore("$name.jpg", "image/jpeg") { bmp.compress(Bitmap.CompressFormat.JPEG, 95, it) }
         val thumb = Bitmap.createScaledBitmap(bmp, 240, 240 * bmp.height / bmp.width, true)
         bmp.recycle()
         progress("Сохранение DNG...", center = false)
         writeToMediaStore("$name.dng", MIME_DNG) {
-            dev.writeDng(it, white, orientation, android.os.Build.MANUFACTURER, android.os.Build.MODEL)
+            dev.writeDng(it, white, orientation, android.os.Build.MANUFACTURER, android.os.Build.MODEL, gainEv)
         }
         dev.release()
         val msg = "Выдержка ${preset.durationSec} с: сложено $nFrames кадров по ${Values.shutterText(expUsed)}, ISO $isoUsed" +
             (if (steady) " (штатив)" else " (с рук)") +
+            (if (gainEv > 0.05f) ", осветлено +%.1f EV".format(Locale.US, gainEv) else "") +
             "\nотброшено: $nBlurry смазанных, $nSkipped не выровнялось; кадр после обрезки: $kept%"
         Log.i(TAG, msg + ", пришло кадров: ${arrived.get()}")
         main.post { listener.onShotSaved(jpgUri, "image/jpeg", thumb, msg) }
