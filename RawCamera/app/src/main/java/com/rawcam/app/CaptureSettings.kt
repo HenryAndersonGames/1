@@ -29,6 +29,8 @@ enum class StackPreset(
     val steadyMaxExpNs: Long,
     /** > 0 - режим длинной выдержки: столько секунд снимаем поток кадров. */
     val durationSec: Int = 0,
+    /** Выравнивать только по центру: фон размывается за счёт движения телефона (параллакс). */
+    val centerOnly: Boolean = false,
 ) {
     HDR("HDR", 3, 3, true, false, true, 33_000_000L, 250_000_000L),
     CLEAN("Без шума", 6, 6, true, false, false, 33_000_000L, 250_000_000L),
@@ -38,6 +40,7 @@ enum class StackPreset(
     LONG8("Выдержка 8 с", 0, 0, false, false, false, 33_000_000L, 250_000_000L, 8),
     LONG15("Выдержка 15 с", 0, 0, false, false, false, 33_000_000L, 250_000_000L, 15),
     LONG30("Выдержка 30 с", 0, 0, false, false, false, 33_000_000L, 250_000_000L, 30),
+    BOKEH("Размытие фона", 0, 0, false, false, false, 33_000_000L, 66_000_000L, 3, true),
 }
 
 enum class FlashMode(val title: String) {

@@ -600,6 +600,7 @@ class CameraController(
         if (stackActive) {
             if (stackBusy) return
             stackBusy = true
+            captureOrientation = jpegOrientation(info)
             state = STATE_STACK
             stackExec.execute { runStackSafe() }
             return
@@ -684,7 +685,7 @@ class CameraController(
     }
 
     private fun jpegOrientation(info: CameraInfo): Int {
-        val dev = deviceOrientation
+        val dev = motion.orientation
         return if (info.facing == CameraMetadata.LENS_FACING_FRONT) {
             (info.sensorOrientation - dev + 360) % 360
         } else {
@@ -918,7 +919,15 @@ class CameraController(
 
     private enum class Tonemap { PRESET_SRGB, GAMMA22, CURVE_SRGB, DEFAULT }
 
-    private fun tonemapFor(info: CameraInfo): Tonemap = when {
+    /**
+     * Тоновая кривая кадров серии. Оставляем «родную» кривую камеры (как в её превью и JPEG):
+     * так картинка выглядит естественно, а сложение уменьшает шум и спасает света.
+     */
+    @Suppress("UNUSED_PARAMETER")
+    private fun tonemapFor(info: CameraInfo): Tonemap = Tonemap.DEFAULT
+
+    @Suppress("unused")
+    private fun tonemapForced(info: CameraInfo): Tonemap = when {
         CameraMetadata.TONEMAP_MODE_PRESET_CURVE in info.tonemapModes -> Tonemap.PRESET_SRGB
         CameraMetadata.TONEMAP_MODE_GAMMA_VALUE in info.tonemapModes -> Tonemap.GAMMA22
         CameraMetadata.TONEMAP_MODE_CONTRAST_CURVE in info.tonemapModes && info.maxCurvePoints >= 16 -> Tonemap.CURVE_SRGB
@@ -1021,6 +1030,8 @@ class CameraController(
     private fun progress(text: String?, center: Boolean = true) = main.post { listener.onStackProgress(text, center) }
 
     @Volatile private var stackBusy = false
+    /** Ориентация телефона в момент нажатия (а не в конце обработки). */
+    @Volatile private var captureOrientation = 0
 
     private fun runStackSafe() {
         try {
@@ -1206,22 +1217,22 @@ class CameraController(
         // 5. Проявка и сохранение
         progress("Проявка (${merger.frames} кадров)...", center = false)
         val white = merger.finish()
-        val look = merger.analyze(preset.night)
-        val orientation = jpegOrientation(info)
+        val orientation = captureOrientation
         val name = "STACK_" + SimpleDateFormat("yyyyMMdd_HHmmss_SSS", Locale.US).format(Date())
-        val bmp = merger.render(look, orientation)
+        val bmp = merger.render(white, orientation)
         val jpgUri = writeToMediaStore("$name.jpg", "image/jpeg") { bmp.compress(Bitmap.CompressFormat.JPEG, 95, it) }
         val thumb = Bitmap.createScaledBitmap(bmp, 240, 240 * bmp.height / bmp.width, true)
         bmp.recycle()
         progress("Сохранение DNG...", center = false)
         writeToMediaStore("$name.dng", MIME_DNG) {
-            merger.writeDng(it, white, look.gainLog2, orientation, android.os.Build.MANUFACTURER, android.os.Build.MODEL)
+            merger.writeDng(it, white, orientation, android.os.Build.MANUFACTURER, android.os.Build.MODEL)
         }
         merger.release()
         val tSave = SystemClock.elapsedRealtime()
 
         val hdr = if (white > 1.05f) ", света +%.1f EV".format(Locale.US, ln(white.toDouble()) / ln(2.0)) else ""
-        val msg = "Готово: ${merger.frames} кадров по ${Values.shutterText(expForUi)}$hdr\n" +
+        val dropped = if (merger.blurry + merger.unaligned > 0) ", отброшено: ${merger.blurry} смазанных, ${merger.unaligned} не выровнялось" else ""
+        val msg = "Готово: ${merger.frames} кадров по ${Values.shutterText(expForUi)}$hdr$dropped\n" +
             "съёмка %.1f с, обработка %.1f с, сохранение %.1f с".format(
                 Locale.US, (tCapture - t0) / 1000.0, (tProc - tCapture) / 1000.0, (tSave - tProc) / 1000.0,
             )
@@ -1237,7 +1248,7 @@ class CameraController(
         val size = activeOutput ?: return
         val tm = tonemapFor(info)
 
-        progress("Не двигайте телефон")
+        progress(if (preset.centerOnly) "Плавно ведите телефон по маленькому кругу,\nобъект держите в центре" else "Не двигайте телефон")
         if (!isManualFocus() && info.hasAf && tapRegions == null) {
             buildPreview()?.let {
                 it.set(CaptureRequest.CONTROL_AF_TRIGGER, CameraMetadata.CONTROL_AF_TRIGGER_START)
@@ -1251,7 +1262,7 @@ class CameraController(
         val steady = motion.isSteady()
         val frameMax = if (steady) preset.steadyMaxExpNs else preset.handheldMaxExpNs
 
-        val acc = LongExposure(size.width, size.height, tm == Tonemap.GAMMA22)
+        val acc = LongExposure(size.width, size.height, tm == Tonemap.GAMMA22, preset.centerOnly)
         val busy = java.util.concurrent.atomic.AtomicBoolean(false)
         val processed = java.util.concurrent.atomic.AtomicInteger(0)
         val arrived = java.util.concurrent.atomic.AtomicInteger(0)
@@ -1308,7 +1319,8 @@ class CameraController(
         val durMs = preset.durationSec * 1000L
         while (SystemClock.elapsedRealtime() - start < durMs && procError == null) {
             val t = (SystemClock.elapsedRealtime() - start) / 1000.0
-            progress("Выдержка %.1f / %d с\n%d кадров".format(Locale.US, t, preset.durationSec, processed.get()))
+            val hint = if (preset.centerOnly) "\nведите по кругу, объект в центре" else ""
+            progress("Выдержка %.1f / %d с\n%d кадров%s".format(Locale.US, t, preset.durationSec, processed.get(), hint))
             Thread.sleep(200)
         }
         collecting.set(false)
@@ -1323,30 +1335,30 @@ class CameraController(
         if (acc.frames == 0) throw IllegalStateException("не получено ни одного кадра")
 
         progress("Проявка (${acc.frames} кадров)...", center = false)
-        val orientation = jpegOrientation(info)
+        val orientation = captureOrientation
         val name = "LONG_" + SimpleDateFormat("yyyyMMdd_HHmmss_SSS", Locale.US).format(Date())
         val crop = acc.cropRect()
         val kept = (crop[2] - crop[0]).toLong() * (crop[3] - crop[1]) * 100 / (size.width.toLong() * size.height)
         val nFrames = acc.frames
         val nSkipped = acc.skipped
+        val nBlurry = acc.blurry
         val (linear, lw, lh) = acc.toLinear()
         acc.release()
         // Та же «проявка», что и у серий: автоэкспозиция, сжатие светов, вытягивание теней.
         val dev = StackMerger(lw, lh, false, tm == Tonemap.GAMMA22, linear)
         val white = dev.whitePoint()
-        val look = dev.analyze(night = true)
-        val bmp = dev.render(look, orientation)
+        val bmp = dev.render(white, orientation)
         val jpgUri = writeToMediaStore("$name.jpg", "image/jpeg") { bmp.compress(Bitmap.CompressFormat.JPEG, 95, it) }
         val thumb = Bitmap.createScaledBitmap(bmp, 240, 240 * bmp.height / bmp.width, true)
         bmp.recycle()
         progress("Сохранение DNG...", center = false)
         writeToMediaStore("$name.dng", MIME_DNG) {
-            dev.writeDng(it, white, look.gainLog2, orientation, android.os.Build.MANUFACTURER, android.os.Build.MODEL)
+            dev.writeDng(it, white, orientation, android.os.Build.MANUFACTURER, android.os.Build.MODEL)
         }
         dev.release()
         val msg = "Выдержка ${preset.durationSec} с: сложено $nFrames кадров по ${Values.shutterText(expUsed)}, ISO $isoUsed" +
             (if (steady) " (штатив)" else " (с рук)") +
-            "\nпропущено при выравнивании: $nSkipped, кадр после обрезки: $kept%"
+            "\nотброшено: $nBlurry смазанных, $nSkipped не выровнялось; кадр после обрезки: $kept%"
         Log.i(TAG, msg + ", пришло кадров: ${arrived.get()}")
         main.post { listener.onShotSaved(jpgUri, "image/jpeg", thumb, msg) }
     }
