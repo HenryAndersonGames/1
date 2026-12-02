@@ -29,7 +29,12 @@ jobs:
       - name: Сборка APK
         run: |
           chmod +x gradlew
-          ./gradlew assembleRelease --stacktrace
+          # Maven Central иногда отвечает 429 - повторяем с паузой.
+          for i in 1 2 3 4; do
+            ./gradlew assembleRelease --stacktrace && break
+            [ "$i" = 4 ] && exit 1
+            sleep $((i * 45))
+          done
           cp app/build/outputs/apk/release/app-release.apk RawCamera.apk
 
       - uses: actions/upload-artifact@v4
