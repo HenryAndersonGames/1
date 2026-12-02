@@ -396,16 +396,34 @@ class StackMerger(
     }
 
     /** 16-битный линейный DNG (LinearRaw) - Lightroom открывает его как RAW. */
+    /**
+     * 16-битный линейный DNG (LinearRaw) - Lightroom открывает его как RAW.
+     * Пиксели записываются уже повёрнутыми (флаг поворота = «как есть»):
+     * Галерея Samsung флаг поворота в DNG не учитывает.
+     */
     fun writeDng(out: OutputStream, white: Float, orientation: Int, make: String, model: String, extraEv: Float = 0f) {
         val baseline = ln(white.toDouble()) / ln(2.0) + extraEv
-        LinearDng.write(BufferedOutputStream(out, 1 shl 20), width, height, orientation, baseline, make, model) { y, row ->
-            val scale = 65535f / white
-            var k = y * width * 3
+        val rot = orientation == 90 || orientation == 270
+        val outW = if (rot) height else width
+        val outH = if (rot) width else height
+        val scale = 65535f / white
+        LinearDng.write(BufferedOutputStream(out, 1 shl 20), outW, outH, 0, baseline, make, model) { oy, row ->
             var o = 0
-            for (x in 0 until width * 3) {
-                val v = (acc[k++] * scale + 0.5f).toInt().coerceIn(0, 65535)
-                row[o++] = (v and 0xFF).toByte()
-                row[o++] = (v shr 8).toByte()
+            for (ox in 0 until outW) {
+                val x: Int
+                val y: Int
+                when (orientation) {
+                    90 -> { x = oy; y = height - 1 - ox }
+                    180 -> { x = width - 1 - ox; y = height - 1 - oy }
+                    270 -> { x = width - 1 - oy; y = ox }
+                    else -> { x = ox; y = oy }
+                }
+                var k = (y * width + x) * 3
+                for (c in 0 until 3) {
+                    val v = (acc[k++] * scale + 0.5f).toInt().coerceIn(0, 65535)
+                    row[o++] = (v and 0xFF).toByte()
+                    row[o++] = (v shr 8).toByte()
+                }
             }
         }
     }
