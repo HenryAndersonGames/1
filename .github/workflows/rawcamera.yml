@@ -1,0 +1,48 @@
+name: Сборка RAW Камеры (APK)
+
+on:
+  push:
+    paths:
+      - "RawCamera/**"
+      - ".github/workflows/rawcamera.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: RawCamera
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - uses: gradle/actions/setup-gradle@v4
+
+      - name: Сборка APK
+        run: |
+          chmod +x gradlew
+          ./gradlew assembleRelease --stacktrace
+          cp app/build/outputs/apk/release/app-release.apk RawCamera.apk
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: RawCamera-apk
+          path: RawCamera/RawCamera.apk
+
+      - name: Публикация в Releases
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: rawcamera-${{ github.run_number }}
+          name: RAW Камера, сборка ${{ github.run_number }}
+          target_commitish: ${{ github.sha }}
+          files: RawCamera/RawCamera.apk
+          body: |
+            Скачайте RawCamera.apk на телефон и установите (разрешите установку из этого источника).

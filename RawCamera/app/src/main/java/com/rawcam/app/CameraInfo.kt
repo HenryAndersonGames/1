@@ -1,0 +1,139 @@
+package com.rawcam.app
+
+import android.graphics.ImageFormat
+import android.graphics.Rect
+import android.graphics.SurfaceTexture
+import android.hardware.camera2.CameraCharacteristics
+import android.hardware.camera2.CameraManager
+import android.hardware.camera2.CameraMetadata
+import android.util.Range
+import android.util.Rational
+import android.util.Size
+import kotlin.math.abs
+import kotlin.math.roundToInt
+import kotlin.math.sqrt
+
+/** Всё, что нужно знать о конкретной камере (объективе). */
+class CameraInfo(val id: String, val ch: CameraCharacteristics) {
+
+    val facing: Int = ch.get(CameraCharacteristics.LENS_FACING) ?: CameraMetadata.LENS_FACING_BACK
+    val caps: Set<Int> = ch.get(CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES)?.toSet() ?: emptySet()
+    val hwLevel: Int = ch.get(CameraCharacteristics.INFO_SUPPORTED_HARDWARE_LEVEL)
+        ?: CameraMetadata.INFO_SUPPORTED_HARDWARE_LEVEL_LEGACY
+
+    private val map = ch.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP)
+
+    val jpegSize: Size? = map?.getOutputSizes(ImageFormat.JPEG)?.maxByOrNull { it.width.toLong() * it.height }
+    val rawSize: Size? = map?.getOutputSizes(ImageFormat.RAW_SENSOR)?.maxByOrNull { it.width.toLong() * it.height }
+
+    val rawSupported: Boolean =
+        CameraMetadata.REQUEST_AVAILABLE_CAPABILITIES_RAW in caps && rawSize != null
+    val manualSensor: Boolean = CameraMetadata.REQUEST_AVAILABLE_CAPABILITIES_MANUAL_SENSOR in caps
+
+    val minFocus: Float = ch.get(CameraCharacteristics.LENS_INFO_MINIMUM_FOCUS_DISTANCE) ?: 0f
+    val manualFocus: Boolean = manualSensor && minFocus > 0f
+
+    val afModes: Set<Int> = ch.get(CameraCharacteristics.CONTROL_AF_AVAILABLE_MODES)?.toSet() ?: emptySet()
+    val hasAf: Boolean = CameraMetadata.CONTROL_AF_MODE_AUTO in afModes ||
+        CameraMetadata.CONTROL_AF_MODE_CONTINUOUS_PICTURE in afModes
+    val awbModes: Set<Int> = ch.get(CameraCharacteristics.CONTROL_AWB_AVAILABLE_MODES)?.toSet() ?: emptySet()
+    val hasFlash: Boolean = ch.get(CameraCharacteristics.FLASH_INFO_AVAILABLE) == true
+
+    val isoRange: Range<Int> = ch.get(CameraCharacteristics.SENSOR_INFO_SENSITIVITY_RANGE) ?: Range(100, 800)
+    val expRange: Range<Long> = ch.get(CameraCharacteristics.SENSOR_INFO_EXPOSURE_TIME_RANGE)
+        ?: Range(100_000L, 100_000_000L)
+    val evRange: Range<Int> = ch.get(CameraCharacteristics.CONTROL_AE_COMPENSATION_RANGE) ?: Range(0, 0)
+    val evStep: Rational = ch.get(CameraCharacteristics.CONTROL_AE_COMPENSATION_STEP) ?: Rational(1, 3)
+
+    val sensorOrientation: Int = ch.get(CameraCharacteristics.SENSOR_ORIENTATION) ?: 90
+    val activeArray: Rect = ch.get(CameraCharacteristics.SENSOR_INFO_ACTIVE_ARRAY_SIZE) ?: Rect(0, 0, 4000, 3000)
+    val maxAfRegions: Int = ch.get(CameraCharacteristics.CONTROL_MAX_REGIONS_AF) ?: 0
+    val maxAeRegions: Int = ch.get(CameraCharacteristics.CONTROL_MAX_REGIONS_AE) ?: 0
+
+    val nrModes: Set<Int> = ch.get(CameraCharacteristics.NOISE_REDUCTION_AVAILABLE_NOISE_REDUCTION_MODES)?.toSet() ?: emptySet()
+    val edgeModes: Set<Int> = ch.get(CameraCharacteristics.EDGE_AVAILABLE_EDGE_MODES)?.toSet() ?: emptySet()
+    val oisModes: Set<Int> = ch.get(CameraCharacteristics.LENS_INFO_AVAILABLE_OPTICAL_STABILIZATION)?.toSet() ?: emptySet()
+    val shadingMapModes: Set<Int> = ch.get(CameraCharacteristics.STATISTICS_INFO_AVAILABLE_LENS_SHADING_MAP_MODES)?.toSet() ?: emptySet()
+
+    val focalLength: Float = ch.get(CameraCharacteristics.LENS_INFO_AVAILABLE_FOCAL_LENGTHS)?.firstOrNull() ?: 0f
+    val apertures: FloatArray = ch.get(CameraCharacteristics.LENS_INFO_AVAILABLE_APERTURES) ?: FloatArray(0)
+
+    /** Эквивалентное фокусное расстояние (как у полного кадра 35 мм). */
+    val equivFocal: Int = run {
+        val s = ch.get(CameraCharacteristics.SENSOR_INFO_PHYSICAL_SIZE)
+        if (s == null || focalLength <= 0f) 0
+        else (focalLength * 43.27f / sqrt(s.width * s.width + s.height * s.height)).roundToInt()
+    }
+
+    val usable: Boolean = jpegSize != null && map != null &&
+        CameraMetadata.REQUEST_AVAILABLE_CAPABILITIES_BACKWARD_COMPATIBLE in caps
+
+    val label: String
+        get() {
+            val side = when (facing) {
+                CameraMetadata.LENS_FACING_FRONT -> "Фронт."
+                CameraMetadata.LENS_FACING_BACK -> "Основн."
+                else -> "Внешн."
+            }
+            val mm = if (equivFocal > 0) " ${equivFocal}мм" else ""
+            val raw = if (rawSupported) "  RAW" else "  (без RAW)"
+            return "$side$mm  [id $id]$raw"
+        }
+
+    val shortLabel: String
+        get() = when {
+            facing == CameraMetadata.LENS_FACING_FRONT -> "Фронт"
+            equivFocal > 0 -> "${equivFocal}мм"
+            else -> "id $id"
+        }
+
+    /** Размер превью с тем же соотношением сторон, что и фото, не больше ~1080p. */
+    fun previewSize(): Size {
+        val sizes = map?.getOutputSizes(SurfaceTexture::class.java) ?: return Size(1440, 1080)
+        val target = jpegSize ?: Size(4, 3)
+        val aspect = target.width.toDouble() / target.height
+        val fitting = sizes.filter { it.width <= 1920 && it.height <= 1440 }
+        val sameAspect = fitting.filter { abs(it.width.toDouble() / it.height - aspect) < 0.02 }
+        return (sameAspect.ifEmpty { fitting }.ifEmpty { sizes.toList() })
+            .maxByOrNull { it.width.toLong() * it.height }!!
+    }
+
+    fun clampIso(v: Int): Int = v.coerceIn(isoRange.lower, isoRange.upper)
+    fun clampExp(v: Long): Long = v.coerceIn(expRange.lower, expRange.upper)
+
+    fun hardwareLevelName(): String = when (hwLevel) {
+        CameraMetadata.INFO_SUPPORTED_HARDWARE_LEVEL_LEGACY -> "LEGACY (минимальный)"
+        CameraMetadata.INFO_SUPPORTED_HARDWARE_LEVEL_LIMITED -> "LIMITED"
+        CameraMetadata.INFO_SUPPORTED_HARDWARE_LEVEL_FULL -> "FULL"
+        CameraMetadata.INFO_SUPPORTED_HARDWARE_LEVEL_3 -> "LEVEL_3 (максимальный)"
+        CameraMetadata.INFO_SUPPORTED_HARDWARE_LEVEL_EXTERNAL -> "EXTERNAL"
+        else -> hwLevel.toString()
+    }
+
+    companion object {
+        /**
+         * Список камер. Кроме официального списка пробуем id 0..15: на многих Samsung
+         * так находятся дополнительные объективы (широкоугольный, теле).
+         */
+        fun enumerate(manager: CameraManager): List<CameraInfo> {
+            val ids = LinkedHashSet<String>()
+            try { ids.addAll(manager.cameraIdList) } catch (_: Exception) {}
+            for (i in 0..15) ids.add(i.toString())
+            val all = ids.mapNotNull { id ->
+                try { CameraInfo(id, manager.getCameraCharacteristics(id)).takeIf { it.usable } } catch (_: Exception) { null }
+            }
+            // Убираем точные дубликаты (тот же сенсор под другим id).
+            val unique = ArrayList<CameraInfo>()
+            for (c in all) {
+                val dup = unique.any {
+                    it.facing == c.facing && it.focalLength == c.focalLength &&
+                        it.activeArray == c.activeArray && it.rawSupported == c.rawSupported
+                }
+                if (!dup) unique.add(c)
+            }
+            return unique.sortedWith(
+                compareBy<CameraInfo>({ if (it.facing == CameraMetadata.LENS_FACING_BACK) 0 else 1 }, { it.equivFocal })
+            )
+        }
+    }
+}

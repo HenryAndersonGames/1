@@ -1,0 +1,638 @@
+package com.rawcam.app
+
+import android.Manifest
+import android.app.Activity
+import android.app.AlertDialog
+import android.content.Intent
+import android.content.SharedPreferences
+import android.content.pm.PackageManager
+import android.graphics.Bitmap
+import android.graphics.Typeface
+import android.hardware.camera2.CameraMetadata
+import android.net.Uri
+import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
+import android.view.Gravity
+import android.view.KeyEvent
+import android.view.OrientationEventListener
+import android.view.View
+import android.view.WindowManager
+import android.widget.ImageView
+import android.widget.LinearLayout
+import android.widget.SeekBar
+import android.widget.TextView
+import android.widget.Toast
+import java.util.Locale
+import kotlin.math.roundToInt
+
+class MainActivity : Activity(), CameraController.Listener {
+
+    private enum class Param(val title: String) {
+        ISO("ISO"),
+        SHUTTER("Выдержка"),
+        FOCUS("Фокус"),
+        WB("Баланс"),
+        EV("Экспо"),
+    }
+
+    private lateinit var controller: CameraController
+    private lateinit var prefs: SharedPreferences
+
+    private lateinit var textureView: AutoFitTextureView
+    private lateinit var overlay: OverlayView
+    private lateinit var txtReadout: TextView
+    private lateinit var txtCountdown: TextView
+    private lateinit var btnFormat: TextView
+    private lateinit var btnFlash: TextView
+    private lateinit var btnTimer: TextView
+    private lateinit var btnGrid: TextView
+    private lateinit var sliderPanel: LinearLayout
+    private lateinit var txtSliderTitle: TextView
+    private lateinit var btnSliderAuto: TextView
+    private lateinit var seek: SeekBar
+    private lateinit var paramsRow: LinearLayout
+    private lateinit var modeAuto: TextView
+    private lateinit var modePro: TextView
+    private lateinit var imgThumb: ImageView
+    private lateinit var btnShutter: View
+    private lateinit var btnLens: TextView
+
+    private val paramViews = LinkedHashMap<Param, TextView>()
+    private var activeParam: Param? = null
+    private var ignoreSeek = false
+
+    private var isoValues: List<Int> = emptyList()
+    private var shutterValues: List<Long> = emptyList()
+    private var awbValues: List<Int> = emptyList()
+
+    private var liveIso = 0
+    private var liveExp = 0L
+    private var liveFocus: Float? = null
+
+    private var timerSeconds = 0
+    private var countdownLeft = 0
+    private var busy = false
+    private var lastUri: Uri? = null
+    private var lastMime: String? = null
+
+    private val main = Handler(Looper.getMainLooper())
+    private lateinit var orientationListener: OrientationEventListener
+
+    // ---------- Жизненный цикл ----------
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        setContentView(R.layout.activity_main)
+        prefs = getSharedPreferences("settings", MODE_PRIVATE)
+
+        textureView = requireViewById<AutoFitTextureView>(R.id.texture)
+        overlay = requireViewById<OverlayView>(R.id.overlay)
+        txtReadout = requireViewById<TextView>(R.id.txtReadout)
+        txtCountdown = requireViewById<TextView>(R.id.txtCountdown)
+        btnFormat = requireViewById<TextView>(R.id.btnFormat)
+        btnFlash = requireViewById<TextView>(R.id.btnFlash)
+        btnTimer = requireViewById<TextView>(R.id.btnTimer)
+        btnGrid = requireViewById<TextView>(R.id.btnGrid)
+        sliderPanel = requireViewById<LinearLayout>(R.id.sliderPanel)
+        txtSliderTitle = requireViewById<TextView>(R.id.txtSliderTitle)
+        btnSliderAuto = requireViewById<TextView>(R.id.btnSliderAuto)
+        seek = requireViewById<SeekBar>(R.id.seek)
+        paramsRow = requireViewById<LinearLayout>(R.id.paramsRow)
+        modeAuto = requireViewById<TextView>(R.id.modeAuto)
+        modePro = requireViewById<TextView>(R.id.modePro)
+        imgThumb = requireViewById<ImageView>(R.id.imgThumb)
+        btnShutter = requireViewById<View>(R.id.btnShutter)
+        btnLens = requireViewById<TextView>(R.id.btnLens)
+
+        controller = CameraController(this, textureView, this)
+        loadPrefs()
+        buildParamViews()
+        setupListeners()
+        refreshTopBar()
+        refreshMode()
+
+        orientationListener = object : OrientationEventListener(this) {
+            override fun onOrientationChanged(orientation: Int) {
+                if (orientation == ORIENTATION_UNKNOWN) return
+                controller.deviceOrientation = ((orientation + 45) / 90 * 90) % 360
+            }
+        }
+
+        textureView.addOnLayoutChangeListener { _, l, t, r, b, _, _, _, _ ->
+            overlay.setFrame(l.toFloat(), t.toFloat(), r.toFloat(), b.toFloat())
+        }
+    }
+
+    override fun onResume() {
+        super.onResume()
+        orientationListener.enable()
+        if (checkSelfPermission(Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED) {
+            controller.start()
+        } else {
+            requestPermissions(arrayOf(Manifest.permission.CAMERA), REQ_CAMERA)
+        }
+    }
+
+    override fun onPause() {
+        orientationListener.disable()
+        cancelCountdown()
+        controller.stop()
+        savePrefs()
+        super.onPause()
+    }
+
+    override fun onRequestPermissionsResult(requestCode: Int, permissions: Array<out String>, grantResults: IntArray) {
+        super.onRequestPermissionsResult(requestCode, permissions, grantResults)
+        if (requestCode != REQ_CAMERA) return
+        if (grantResults.firstOrNull() == PackageManager.PERMISSION_GRANTED) {
+            controller.start()
+        } else {
+            toast("Без доступа к камере приложение не работает")
+        }
+    }
+
+    override fun onKeyDown(keyCode: Int, event: KeyEvent): Boolean {
+        if (keyCode == KeyEvent.KEYCODE_VOLUME_DOWN || keyCode == KeyEvent.KEYCODE_VOLUME_UP ||
+            keyCode == KeyEvent.KEYCODE_CAMERA
+        ) {
+            if (event.repeatCount == 0) onShutter()
+            return true
+        }
+        return super.onKeyDown(keyCode, event)
+    }
+
+    // ---------- Настройки ----------
+
+    private fun loadPrefs() {
+        val s = controller.settings
+        s.format = PhotoFormat.entries.getOrElse(prefs.getInt("format", 0)) { PhotoFormat.RAW_JPEG }
+        s.flash = FlashMode.entries.getOrElse(prefs.getInt("flash", 0)) { FlashMode.OFF }
+        s.proMode = prefs.getBoolean("pro", false)
+        timerSeconds = prefs.getInt("timer", 0)
+        controller.preferredId = prefs.getString("camera", null)
+        overlay.gridEnabled = prefs.getBoolean("grid", true)
+    }
+
+    private fun savePrefs() {
+        val s = controller.settings
+        prefs.edit()
+            .putInt("format", s.format.ordinal)
+            .putInt("flash", s.flash.ordinal)
+            .putBoolean("pro", s.proMode)
+            .putInt("timer", timerSeconds)
+            .putBoolean("grid", overlay.gridEnabled)
+            .putString("camera", controller.current?.id)
+            .apply()
+    }
+
+    // ---------- Построение интерфейса ----------
+
+    private fun buildParamViews() {
+        paramsRow.removeAllViews()
+        for (p in Param.entries) {
+            val tv = TextView(this).apply {
+                layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.MATCH_PARENT, 1f)
+                gravity = Gravity.CENTER
+                textSize = 13f
+                typeface = Typeface.DEFAULT_BOLD
+                setOnClickListener { onParamClick(p) }
+            }
+            paramViews[p] = tv
+            paramsRow.addView(tv)
+        }
+    }
+
+    private fun setupListeners() {
+        btnFormat.setOnClickListener {
+            val info = controller.current
+            val s = controller.settings
+            val next = PhotoFormat.entries[(s.format.ordinal + 1) % PhotoFormat.entries.size]
+            if (next != PhotoFormat.JPEG && !controller.rawActive) {
+                s.format = PhotoFormat.JPEG
+                toast(if (info?.rawSupported == true) "RAW недоступен в этой конфигурации" else "Эта камера не отдаёт RAW")
+            } else {
+                s.format = next
+            }
+            refreshTopBar()
+        }
+        btnFlash.setOnClickListener {
+            val s = controller.settings
+            if (controller.current?.hasFlash != true) {
+                toast("У этой камеры нет вспышки")
+                return@setOnClickListener
+            }
+            s.flash = FlashMode.entries[(s.flash.ordinal + 1) % FlashMode.entries.size]
+            refreshTopBar()
+            controller.updatePreview()
+        }
+        btnTimer.setOnClickListener {
+            timerSeconds = when (timerSeconds) { 0 -> 2; 2 -> 5; 5 -> 10; else -> 0 }
+            refreshTopBar()
+        }
+        btnGrid.setOnClickListener {
+            overlay.gridEnabled = !overlay.gridEnabled
+            refreshTopBar()
+        }
+        requireViewById<View>(R.id.btnInfo).setOnClickListener { showInfo() }
+
+        modeAuto.setOnClickListener { setProMode(false) }
+        modePro.setOnClickListener { setProMode(true) }
+
+        btnShutter.setOnClickListener { onShutter() }
+        btnLens.setOnClickListener { chooseLens() }
+        imgThumb.setOnClickListener { openLast() }
+
+        overlay.onTap = { nx, ny, x, y ->
+            if (controller.isManualFocus() && controller.isManualExposure()) {
+                toast("В ручном фокусе и экспозиции касание не используется")
+            } else {
+                overlay.showRing(x, y)
+                controller.tapToFocus(nx, ny)
+            }
+        }
+
+        btnSliderAuto.setOnClickListener {
+            val s = controller.settings
+            when (activeParam) {
+                Param.ISO -> s.isoAuto = true
+                Param.SHUTTER -> s.shutterAuto = true
+                Param.FOCUS -> s.focusAuto = true
+                Param.WB -> s.awbMode = CameraMetadata.CONTROL_AWB_MODE_AUTO
+                Param.EV -> s.ev = 0
+                null -> {}
+            }
+            syncSlider()
+            refreshParams()
+            controller.updatePreview()
+        }
+
+        seek.setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
+            override fun onProgressChanged(sb: SeekBar, progress: Int, fromUser: Boolean) {
+                if (!fromUser || ignoreSeek) return
+                onSliderChanged(progress)
+            }
+            override fun onStartTrackingTouch(sb: SeekBar) {}
+            override fun onStopTrackingTouch(sb: SeekBar) {}
+        })
+    }
+
+    private fun setProMode(pro: Boolean) {
+        val s = controller.settings
+        if (s.proMode == pro) return
+        if (pro) {
+            // Стартуем с текущих автоматических значений, чтобы картинка не прыгала.
+            s.iso = controller.lastIso
+            s.exposureNs = controller.lastExp
+            s.focusDiopters = controller.lastFocus ?: 0f
+        }
+        s.proMode = pro
+        refreshMode()
+        controller.updatePreview()
+    }
+
+    private fun refreshMode() {
+        val pro = controller.settings.proMode
+        modeAuto.setTextColor(getColor(if (pro) R.color.text_dim else R.color.accent))
+        modePro.setTextColor(getColor(if (pro) R.color.accent else R.color.text_dim))
+        val visible = if (pro) Param.entries.toSet() else setOf(Param.WB, Param.EV)
+        for ((p, v) in paramViews) v.visibility = if (p in visible) View.VISIBLE else View.GONE
+        if (activeParam != null && activeParam !in visible) closeSlider()
+        refreshParams()
+    }
+
+    private fun refreshTopBar() {
+        val s = controller.settings
+        btnFormat.text = s.format.title
+        btnFlash.text = s.flash.title
+        btnTimer.text = if (timerSeconds == 0) "Таймер: выкл" else "Таймер: ${timerSeconds}с"
+        btnGrid.text = if (overlay.gridEnabled) "Сетка: вкл" else "Сетка: выкл"
+    }
+
+    private fun refreshParams() {
+        val info = controller.current ?: return
+        val s = controller.settings
+        for ((p, tv) in paramViews) {
+            val (value, auto) = when (p) {
+                Param.ISO -> if (!info.manualSensor) "-" to true
+                    else if (s.isoAuto) autoIsoText() to true else s.iso.toString() to false
+                Param.SHUTTER -> if (!info.manualSensor) "-" to true
+                    else if (s.shutterAuto) autoShutterText() to true else Values.shutterText(s.exposureNs) to false
+                Param.FOCUS -> if (!info.manualFocus) "-" to true
+                    else if (s.focusAuto) (liveFocus?.let { Values.focusText(it) } ?: "AF") to true
+                    else Values.focusText(s.focusDiopters) to false
+                Param.WB -> Values.awbText(s.awbMode) to (s.awbMode == CameraMetadata.CONTROL_AWB_MODE_AUTO)
+                Param.EV -> Values.evText(s.ev, info) to (s.ev == 0)
+            }
+            val title = if (auto && p != Param.WB && p != Param.EV) "${p.title} A" else p.title
+            tv.text = "$title\n$value"
+            val color = when {
+                p == activeParam -> R.color.accent
+                auto -> R.color.text_dim
+                else -> R.color.text
+            }
+            tv.setTextColor(getColor(color))
+        }
+    }
+
+    private fun autoIsoText(): String =
+        if (controller.isManualExposure()) controller.resolveManualExposure().first.toString()
+        else if (liveIso > 0) liveIso.toString() else "-"
+
+    private fun autoShutterText(): String =
+        if (controller.isManualExposure()) Values.shutterText(controller.resolveManualExposure().second)
+        else if (liveExp > 0) Values.shutterText(liveExp) else "-"
+
+    // ---------- Ползунок ----------
+
+    private fun onParamClick(p: Param) {
+        val info = controller.current ?: return
+        val unsupported = when (p) {
+            Param.ISO, Param.SHUTTER -> !info.manualSensor
+            Param.FOCUS -> !info.manualFocus
+            Param.EV -> info.evRange.lower == info.evRange.upper
+            Param.WB -> false
+        }
+        if (unsupported) {
+            toast("Эта камера не даёт управлять параметром «${p.title}»")
+            return
+        }
+        if (activeParam == p) {
+            closeSlider()
+            return
+        }
+        activeParam = p
+        sliderPanel.visibility = View.VISIBLE
+        syncSlider()
+        refreshParams()
+    }
+
+    private fun closeSlider() {
+        activeParam = null
+        sliderPanel.visibility = View.GONE
+        refreshParams()
+    }
+
+    /** Выставить ползунок по текущему значению параметра. */
+    private fun syncSlider() {
+        val info = controller.current ?: return
+        val s = controller.settings
+        val p = activeParam ?: return
+        ignoreSeek = true
+        when (p) {
+            Param.ISO -> {
+                seek.max = (isoValues.size - 1).coerceAtLeast(0)
+                val v = if (s.isoAuto) (if (liveIso > 0) liveIso else s.iso) else s.iso
+                seek.progress = Values.nearestIndexInt(isoValues, v)
+            }
+            Param.SHUTTER -> {
+                seek.max = (shutterValues.size - 1).coerceAtLeast(0)
+                val v = if (s.shutterAuto) (if (liveExp > 0) liveExp else s.exposureNs) else s.exposureNs
+                seek.progress = Values.nearestIndex(shutterValues, v)
+            }
+            Param.FOCUS -> {
+                seek.max = 1000
+                val d = if (s.focusAuto) (liveFocus ?: 0f) else s.focusDiopters
+                seek.progress = if (info.minFocus > 0f) (d / info.minFocus * 1000).roundToInt().coerceIn(0, 1000) else 0
+            }
+            Param.WB -> {
+                seek.max = (awbValues.size - 1).coerceAtLeast(0)
+                seek.progress = awbValues.indexOf(s.awbMode).coerceAtLeast(0)
+            }
+            Param.EV -> {
+                seek.max = info.evRange.upper - info.evRange.lower
+                seek.progress = s.ev - info.evRange.lower
+            }
+        }
+        ignoreSeek = false
+        updateSliderTitle()
+    }
+
+    private fun onSliderChanged(progress: Int) {
+        val info = controller.current ?: return
+        val s = controller.settings
+        when (activeParam) {
+            Param.ISO -> {
+                if (s.isoAuto && s.shutterAuto) s.exposureNs = controller.lastExp
+                s.iso = isoValues.getOrElse(progress) { s.iso }
+                s.isoAuto = false
+            }
+            Param.SHUTTER -> {
+                if (s.isoAuto && s.shutterAuto) s.iso = controller.lastIso
+                s.exposureNs = shutterValues.getOrElse(progress) { s.exposureNs }
+                s.shutterAuto = false
+            }
+            Param.FOCUS -> {
+                s.focusDiopters = info.minFocus * progress / 1000f
+                s.focusAuto = false
+            }
+            Param.WB -> s.awbMode = awbValues.getOrElse(progress) { CameraMetadata.CONTROL_AWB_MODE_AUTO }
+            Param.EV -> s.ev = progress + info.evRange.lower
+            null -> return
+        }
+        updateSliderTitle()
+        refreshParams()
+        controller.updatePreview()
+    }
+
+    private fun updateSliderTitle() {
+        val p = activeParam ?: return
+        val hint = when (p) {
+            Param.ISO -> "чувствительность"
+            Param.SHUTTER -> "время экспозиции"
+            Param.FOCUS -> "влево - бесконечность, вправо - макро"
+            Param.WB -> "баланс белого"
+            Param.EV -> if (controller.isManualExposure() && !controller.settings.isoAuto && !controller.settings.shutterAuto)
+                "не действует при полностью ручной экспозиции" else "поправка экспозиции"
+        }
+        txtSliderTitle.text = "${p.title}: $hint"
+    }
+
+    // ---------- Съёмка ----------
+
+    private fun onShutter() {
+        if (busy) return
+        if (countdownLeft > 0) {
+            cancelCountdown()
+            return
+        }
+        if (timerSeconds > 0) {
+            countdownLeft = timerSeconds
+            tickCountdown()
+        } else {
+            shoot()
+        }
+    }
+
+    private val countdownRunnable = Runnable { tickCountdown() }
+
+    private fun tickCountdown() {
+        if (countdownLeft <= 0) {
+            txtCountdown.visibility = View.GONE
+            shoot()
+            return
+        }
+        txtCountdown.visibility = View.VISIBLE
+        txtCountdown.text = countdownLeft.toString()
+        countdownLeft--
+        main.postDelayed(countdownRunnable, 1000)
+    }
+
+    private fun cancelCountdown() {
+        main.removeCallbacks(countdownRunnable)
+        countdownLeft = 0
+        txtCountdown.visibility = View.GONE
+    }
+
+    private fun shoot() {
+        busy = true
+        btnShutter.isEnabled = false
+        controller.takePicture()
+        // Страховка: если камера не ответила, разблокируем кнопку.
+        main.postDelayed(unlockShutter, 8000)
+    }
+
+    private val unlockShutter = Runnable {
+        busy = false
+        btnShutter.isEnabled = true
+        txtCountdown.visibility = View.GONE
+    }
+
+    // ---------- Колбэки камеры ----------
+
+    override fun onCameraReady(info: CameraInfo, rawActive: Boolean) {
+        isoValues = Values.isoList(info)
+        shutterValues = Values.shutterList(info)
+        awbValues = Values.awbList(info)
+        btnLens.text = info.shortLabel
+        val s = controller.settings
+        if (!rawActive && s.format != PhotoFormat.JPEG) {
+            s.format = PhotoFormat.JPEG
+            toast(if (info.rawSupported) "RAW недоступен, снимаю в JPEG" else "Эта камера не отдаёт RAW, снимаю в JPEG")
+        }
+        if (!info.hasFlash) s.flash = FlashMode.OFF
+        refreshTopBar()
+        syncSlider()
+        refreshParams()
+    }
+
+    override fun onReadout(iso: Int, exposureNs: Long, focusDiopters: Float?) {
+        liveIso = iso
+        liveExp = exposureNs
+        liveFocus = focusDiopters
+        val parts = mutableListOf("ISO $iso", Values.shutterText(exposureNs))
+        if (focusDiopters != null && controller.current?.manualFocus == true) parts.add(Values.focusText(focusDiopters))
+        txtReadout.text = parts.joinToString("   ")
+        refreshParams()
+    }
+
+    override fun onCaptureStarted(exposureNs: Long) {
+        if (exposureNs >= 500_000_000L) {
+            txtCountdown.visibility = View.VISIBLE
+            txtCountdown.textSize = 28f
+            txtCountdown.text = "Экспозиция ${Values.shutterText(exposureNs)}\nне двигайте телефон"
+            txtCountdown.gravity = Gravity.CENTER
+            main.removeCallbacks(unlockShutter)
+            main.postDelayed(unlockShutter, exposureNs / 1_000_000L + 8000)
+        }
+        btnShutter.animate().scaleX(0.85f).scaleY(0.85f).setDuration(80).withEndAction {
+            btnShutter.animate().scaleX(1f).scaleY(1f).setDuration(120).start()
+        }.start()
+    }
+
+    override fun onShotSaved(uri: Uri?, mime: String?, thumb: Bitmap?, message: String?) {
+        main.removeCallbacks(unlockShutter)
+        unlockShutter.run()
+        txtCountdown.textSize = 96f
+        if (uri != null) {
+            lastUri = uri
+            lastMime = mime
+            if (thumb != null) imgThumb.setImageBitmap(thumb)
+            else imgThumb.setImageDrawable(null)
+        }
+        if (message != null) toast(message)
+    }
+
+    override fun onFocusResult(success: Boolean) {
+        overlay.ringResult(success)
+    }
+
+    override fun onError(message: String) {
+        toast(message)
+        main.removeCallbacks(unlockShutter)
+        unlockShutter.run()
+    }
+
+    // ---------- Прочее ----------
+
+    private fun chooseLens() {
+        val list = controller.cameras
+        if (list.isEmpty()) return
+        val currentId = controller.current?.id
+        val names = list.map { (if (it.id == currentId) "• " else "") + it.label }.toTypedArray()
+        AlertDialog.Builder(this)
+            .setTitle("Объектив")
+            .setItems(names) { _, which ->
+                val info = list[which]
+                if (info.id != currentId) {
+                    closeSlider()
+                    controller.switchTo(info)
+                }
+            }
+            .show()
+    }
+
+    private fun openLast() {
+        val uri = lastUri ?: run {
+            toast("Снимки сохраняются в DCIM/RawCamera")
+            return
+        }
+        try {
+            startActivity(
+                Intent(Intent.ACTION_VIEW).setDataAndType(uri, lastMime ?: "image/*")
+                    .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION),
+            )
+        } catch (_: Exception) {
+            toast("Нет приложения для просмотра")
+        }
+    }
+
+    private fun showInfo() {
+        val info = controller.current ?: return
+        val sb = StringBuilder()
+        sb.appendLine("Камера: ${info.label}")
+        sb.appendLine("Уровень Camera2: ${info.hardwareLevelName()}")
+        sb.appendLine("RAW (DNG): ${if (info.rawSupported) "да, ${info.rawSize?.width}x${info.rawSize?.height}" else "нет"}")
+        sb.appendLine("JPEG: ${info.jpegSize?.width}x${info.jpegSize?.height}")
+        sb.appendLine("Ручная экспозиция: ${yesNo(info.manualSensor)}")
+        sb.appendLine("Ручной фокус: ${yesNo(info.manualFocus)}")
+        sb.appendLine("ISO: ${info.isoRange.lower}-${info.isoRange.upper}")
+        sb.appendLine("Выдержка: ${Values.shutterText(info.expRange.lower)} - ${Values.shutterText(info.expRange.upper)}")
+        if (info.minFocus > 0f) sb.appendLine("Мин. дистанция фокуса: ${Values.focusText(info.minFocus)}")
+        if (info.apertures.isNotEmpty()) {
+            sb.appendLine("Диафрагма: " + info.apertures.joinToString { "f/" + String.format(Locale.US, "%.1f", it) })
+        }
+        if (info.focalLength > 0f) {
+            sb.appendLine("Фокусное: ${String.format(Locale.US, "%.2f", info.focalLength)} мм (экв. ${info.equivFocal} мм)")
+        }
+        sb.appendLine("Стабилизатор (OIS): ${yesNo(CameraMetadata.LENS_OPTICAL_STABILIZATION_MODE_ON in info.oisModes)}")
+        sb.appendLine("Вспышка: ${yesNo(info.hasFlash)}")
+        sb.appendLine()
+        sb.appendLine("Файлы: DCIM/RawCamera")
+        sb.appendLine("Кнопки громкости тоже делают снимок.")
+        AlertDialog.Builder(this)
+            .setTitle("Возможности камеры")
+            .setMessage(sb.toString())
+            .setPositiveButton("OK", null)
+            .show()
+    }
+
+    private fun yesNo(b: Boolean) = if (b) "да" else "нет"
+
+    private fun toast(msg: String) = Toast.makeText(this, msg, Toast.LENGTH_SHORT).show()
+
+    companion object {
+        private const val REQ_CAMERA = 1
+    }
+}
