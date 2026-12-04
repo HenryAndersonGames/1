@@ -1,0 +1,262 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no,viewport-fit=cover">
+<meta name="theme-color" content="#0c2433">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<title>Отсекай</title>
+<link href="https://fonts.googleapis.com/css2?family=Rubik:wght@500;700;800&display=swap" rel="stylesheet">
+<style>
+/* VOICE: lively arcade, calm night sea
+   IDEA: an ice floe you cut apart; pieces without the puck drift away
+   PICTURE: the playfield itself, ice on deep water
+   COLOUR and TYPE: deep sea #0c2433, ice #e4f3f7, coral puck #ff6a4d; Rubik upright
+   LAYOUT: HUD on top, field centre, controls at the bottom thumb zone */
+*{box-sizing:border-box;margin:0;padding:0}
+html,body{height:100%;overflow:hidden;touch-action:none;user-select:none;-webkit-user-select:none;-webkit-tap-highlight-color:transparent}
+body{font-family:Rubik,system-ui,Roboto,sans-serif;color:#fff;background:radial-gradient(120% 70% at 50% 0%,#1b4a63 0%,#0c2433 55%,#071722 100%);display:flex;flex-direction:column;padding:env(safe-area-inset-top) env(safe-area-inset-right) env(safe-area-inset-bottom) env(safe-area-inset-left)}
+#hud{padding:12px 16px 6px;display:grid;grid-template-columns:1fr auto 1fr;align-items:center;gap:8px}
+.lbl{font-size:13px;color:#9cc5d4;font-weight:500}
+.val{font-size:20px;font-weight:700}
+#score{font-size:44px;font-weight:800;line-height:1;text-align:center}
+#best{text-align:center;font-size:13px;color:#ffc2b4;font-weight:500}
+#lives{text-align:right;font-size:20px;font-weight:700;color:#ff8a72}
+#prog{margin:6px 16px 0;height:16px;border-radius:9px;background:#0a1c28;border:2px solid #e4f3f7;position:relative;overflow:hidden}
+#pf{height:100%;width:0;background:linear-gradient(90deg,#ff8a5c,#ff6a4d);transition:width .3s}
+#tg{position:absolute;top:-2px;bottom:-2px;width:3px;background:#fff;left:75%}
+#pct{text-align:center;font-size:13px;color:#9cc5d4;margin-top:4px}
+#main{flex:1;display:flex;align-items:center;justify-content:center;min-height:0}
+#wrap{padding:5px;background:#e4f3f7;border-radius:6px;box-shadow:0 10px 30px #0008}
+#field{display:block;background:repeating-linear-gradient(135deg,#0d2e40 0 6px,#0a2534 6px 12px);border-radius:2px;touch-action:none}
+#bar{display:flex;align-items:center;justify-content:space-between;padding:8px 18px 16px}
+.btn{width:58px;height:58px;border-radius:16px;border:0;font:700 22px Rubik,sans-serif;color:#fff;background:#174257;box-shadow:inset 0 -4px 0 #0007;display:grid;place-items:center;cursor:pointer}
+.btn:active{transform:translateY(2px)}
+#rot{width:84px;height:84px;border-radius:50%;background:#ff6a4d;box-shadow:0 0 0 6px #ff6a4d44,inset 0 -5px 0 #0004}
+#rotwrap{display:flex;flex-direction:column;align-items:center;gap:6px}
+#hint{font-size:13px;color:#9cc5d4}
+#ov{position:fixed;inset:0;background:#06131ccc;display:flex;align-items:center;justify-content:center;padding:24px}
+#ov.hide{display:none}
+#card{background:#e4f3f7;color:#0c2433;border-radius:20px;padding:26px 22px;max-width:340px;width:100%;text-align:center}
+#card h1{font-size:36px;font-weight:800;line-height:1.05;margin-bottom:10px}
+#card p{font-size:16px;line-height:1.45;margin-bottom:18px;color:#2b4d5c}
+#go{width:100%;height:54px;border:0;border-radius:14px;background:#ff6a4d;color:#fff;font:700 19px Rubik,sans-serif;cursor:pointer}
+.shake{animation:sh .3s}
+@keyframes sh{20%{transform:translate(-6px,2px)}40%{transform:translate(5px,-3px)}60%{transform:translate(-4px,1px)}80%{transform:translate(3px,0)}}
+@media (prefers-reduced-motion:reduce){.shake{animation:none}}
+</style>
+</head>
+<body>
+<div id="top">
+  <div id="hud">
+    <div><div class="lbl">Уровень</div><div class="val" id="lvl">1</div></div>
+    <div><div id="best">Рекорд 0</div><div id="score">0</div></div>
+    <div id="lives">♥ 2</div>
+  </div>
+  <div id="prog"><div id="pf"></div><div id="tg"></div></div>
+  <div id="pct">0% из 75%</div>
+</div>
+<div id="main"><div id="wrap"><canvas id="field"></canvas></div></div>
+<div id="bar">
+  <button class="btn" id="pause" aria-label="Пауза">II</button>
+  <div id="rotwrap"><button class="btn" id="rot" aria-label="Повернуть"><canvas id="icon" width="120" height="120" style="width:60px;height:60px"></canvas></button><div id="hint">Нажми, чтобы повернуть</div></div>
+  <button class="btn" id="restart" aria-label="Заново">↻</button>
+</div>
+<div id="ov"><div id="card"><h1 id="ovt">Отсекай</h1><p id="ovp">Нажми на льдину, чтобы поставить стенку. Отрезай куски без шайбы. Если шайба заденет растущую стенку, теряешь жизнь. Отрежь 75% и проходи дальше.</p><button id="go">Играть</button></div></div>
+
+<script>
+{
+const GW=40,GH=48,TOTAL=GW*GH,TARGET=75,R=0.7,ARM_SPEED=24;
+const ICE='#e4f3f7',WALL='#ffffff',BUILD='#ff8a5c';
+const $=id=>document.getElementById(id);
+const cv=$('field'),ctx=cv.getContext('2d');
+const off=document.createElement('canvas'),octx=off.getContext('2d');
+const SHAPES=[[[1,0],[0,1]],[[-1,0],[0,1]],[[-1,0],[0,-1]],[[1,0],[0,-1]],[[1,0],[-1,0]],[[0,1],[0,-1]]];
+let cs=10,grid=new Uint8Array(TOTAL),own=new Int8Array(TOTAL),balls=[],piece=null,shape=0;
+let level=1,lives=2,score=0,pct=0,state='menu',dirty=true,flash=[],flashT=0,best=0,levelStart=0;
+try{best=+localStorage.getItem('otsekai_best')||0}catch(e){}
+
+let actx=null;
+function beep(f,d,type,v){try{actx=actx||new(window.AudioContext||window.webkitAudioContext)();const o=actx.createOscillator(),g=actx.createGain(),t=actx.currentTime;o.type=type||'sine';o.frequency.setValueAtTime(f,t);g.gain.setValueAtTime(v||0.07,t);g.gain.exponentialRampToValueAtTime(0.0001,t+d);o.connect(g).connect(actx.destination);o.start(t);o.stop(t+d)}catch(e){}}
+
+function layout(){
+  const dpr=Math.min(window.devicePixelRatio||1,3);
+  const used=$('top').offsetHeight+$('bar').offsetHeight+24;
+  const aw=window.innerWidth-28,ah=window.innerHeight-used;
+  cs=Math.max(3,Math.floor(Math.min(aw/GW,ah/GH)*dpr));
+  cv.width=off.width=GW*cs;cv.height=off.height=GH*cs;
+  cv.style.width=GW*cs/dpr+'px';cv.style.height=GH*cs/dpr+'px';
+  dirty=true;drawIcon();
+}
+
+function drawIcon(){
+  const c=$('icon').getContext('2d');c.clearRect(0,0,120,120);
+  c.strokeStyle='#fff';c.lineWidth=12;c.lineCap='round';
+  const [a,b]=SHAPES[shape];
+  c.beginPath();c.moveTo(60+a[0]*42,60+a[1]*42);c.lineTo(60,60);c.lineTo(60+b[0]*42,60+b[1]*42);c.stroke();
+  c.fillStyle='#fff';c.beginPath();c.arc(60,60,10,0,7);c.fill();
+}
+
+function renderGrid(){
+  octx.clearRect(0,0,off.width,off.height);
+  octx.fillStyle=ICE;
+  for(let y=0;y<GH;y++)for(let x=0;x<GW;x++)if(grid[y*GW+x]!==1)octx.fillRect(x*cs,y*cs,cs,cs);
+  octx.fillStyle=WALL;
+  for(let y=0;y<GH;y++)for(let x=0;x<GW;x++){
+    if(grid[y*GW+x]!==1)continue;
+    let edge=false;
+    for(let dy=-1;dy<=1&&!edge;dy++)for(let dx=-1;dx<=1;dx++){const nx=x+dx,ny=y+dy;if(nx>=0&&ny>=0&&nx<GW&&ny<GH&&grid[ny*GW+nx]!==1){edge=true;break}}
+    if(edge)octx.fillRect(x*cs,y*cs,cs,cs);
+  }
+  dirty=false;
+}
+
+function spawnBalls(){
+  balls=[];const sp=11+level*1.3;
+  for(let i=0;i<level;i++){
+    const a=(Math.floor(Math.random()*4)*90+45+(Math.random()*24-12))*Math.PI/180;
+    balls.push({x:GW*(.25+Math.random()*.5),y:GH*(.25+Math.random()*.5),vx:Math.cos(a)*sp,vy:Math.sin(a)*sp});
+  }
+}
+
+function startLevel(){
+  grid.fill(0);own.fill(-1);piece=null;flash=[];lives=level+1;pct=0;levelStart=score;
+  spawnBalls();dirty=true;state='play';hud();$('ov').classList.add('hide');
+}
+function newGame(){level=1;score=0;startLevel()}
+
+function hud(){
+  $('lvl').textContent=level;$('score').textContent=score;$('best').textContent='Рекорд '+best;
+  $('lives').textContent='♥ '+lives;$('pf').style.width=Math.min(100,pct)+'%';
+  $('tg').style.left='75%';$('pct').textContent=Math.floor(pct)+'% из '+TARGET+'%';
+}
+
+function overlay(t,p,b){$('ovt').textContent=t;$('ovp').textContent=p;$('go').textContent=b;$('ov').classList.remove('hide')}
+
+function probe(x,y){
+  let wall=false,arm=-1;
+  const x0=Math.floor(x-R),x1=Math.floor(x+R-1e-6),y0=Math.floor(y-R),y1=Math.floor(y+R-1e-6);
+  for(let cy=y0;cy<=y1;cy++)for(let cx=x0;cx<=x1;cx++){
+    if(cx<0||cy<0||cx>=GW||cy>=GH){wall=true;continue}
+    const v=grid[cy*GW+cx];if(v===1)wall=true;else if(v===2)arm=own[cy*GW+cx];
+  }
+  return [wall,arm];
+}
+
+function breakArm(i){
+  if(!piece)return;const a=piece.arms[i];if(!a||a.done||a.dead)return;
+  for(const c of a.cells){grid[c]=0;own[c]=-1}
+  a.cells=[];a.dead=true;lives--;dirty=true;
+  beep(140,.35,'sawtooth',.08);try{navigator.vibrate&&navigator.vibrate(120)}catch(e){}
+  const w=$('wrap');w.classList.remove('shake');void w.offsetWidth;w.classList.add('shake');
+  endPieceCheck();hud();
+  if(lives<=0){state='over';saveBest();overlay('Игра окончена','Счёт: '+score+'. Уровень: '+level+'.','Ещё раз')}
+}
+
+function finishArm(i){
+  const a=piece.arms[i];a.done=true;
+  for(const c of a.cells){grid[c]=1;own[c]=-1}
+  dirty=true;beep(660,.08,'triangle');fill();endPieceCheck();
+}
+function endPieceCheck(){if(piece&&piece.arms.every(a=>a.done||a.dead))piece=null}
+
+function fill(){
+  const seen=new Uint8Array(TOTAL),st=[];
+  for(const b of balls){const j=Math.floor(b.y)*GW+Math.floor(b.x);if(j>=0&&j<TOTAL&&grid[j]!==1&&!seen[j]){seen[j]=1;st.push(j)}}
+  while(st.length){
+    const j=st.pop(),x=j%GW,y=(j/GW)|0;
+    const n=[x>0?j-1:-1,x<GW-1?j+1:-1,y>0?j-GW:-1,y<GH-1?j+GW:-1];
+    for(const k of n)if(k>=0&&!seen[k]&&grid[k]!==1){seen[k]=1;st.push(k)}
+  }
+  const got=[];
+  for(let j=0;j<TOTAL;j++)if(grid[j]===0&&!seen[j]){grid[j]=1;got.push(j)}
+  let filled=0;for(let j=0;j<TOTAL;j++)if(grid[j]===1)filled++;
+  pct=filled/TOTAL*100;
+  if(got.length){flash=got;flashT=.45;score+=Math.round(got.length*level/2);beep(880,.15,'sine',.06);setTimeout(()=>beep(1180,.18,'sine',.05),70)}
+  hud();
+  if(pct>=TARGET&&state==='play'){
+    const bonus=lives*50*level;score+=bonus;state='win';saveBest();hud();
+    setTimeout(()=>overlay('Уровень '+level+' пройден','Отрезано '+Math.floor(pct)+'%. Бонус за жизни: '+bonus+'. Дальше шайб станет больше.','Дальше'),350);
+    beep(523,.15);setTimeout(()=>beep(659,.15),120);setTimeout(()=>beep(784,.25),240);
+  }
+}
+
+function saveBest(){if(score>best){best=score;try{localStorage.setItem('otsekai_best',best)}catch(e){}}hud()}
+
+function place(x,y){
+  const S=SHAPES[shape],j=y*GW+x;
+  piece={arms:S.map(d=>({dx:d[0],dy:d[1],hx:x,hy:y,acc:0,cells:[],done:false,dead:false}))};
+  grid[j]=2;own[j]=0;piece.arms[0].cells.push(j);
+  beep(440,.07,'square',.04);
+}
+
+function updatePiece(dt){
+  if(!piece)return;
+  piece.arms.forEach((a,i)=>{
+    if(a.done||a.dead)return;a.acc+=ARM_SPEED*dt;
+    while(a.acc>=1&&!a.done&&!a.dead){
+      a.acc-=1;const nx=a.hx+a.dx,ny=a.hy+a.dy,j=ny*GW+nx;
+      if(nx<0||ny<0||nx>=GW||ny>=GH||grid[j]!==0){finishArm(i);break}
+      grid[j]=2;own[j]=i;a.cells.push(j);a.hx=nx;a.hy=ny;
+    }
+  });
+  if(!piece)return;
+  for(const b of balls){const [,arm]=probe(b.x,b.y);if(arm>=0)breakArm(arm);if(state!=='play')return}
+}
+
+function moveBall(b,dt){
+  const n=Math.max(1,Math.ceil(Math.hypot(b.vx,b.vy)*dt/0.25)),h=dt/n;
+  for(let k=0;k<n&&state==='play';k++){
+    let [w,a]=probe(b.x+b.vx*h,b.y);
+    if(a>=0)breakArm(a);
+    if(w||a>=0)b.vx=-b.vx;else b.x+=b.vx*h;
+    [w,a]=probe(b.x,b.y+b.vy*h);
+    if(a>=0)breakArm(a);
+    if(w||a>=0)b.vy=-b.vy;else b.y+=b.vy*h;
+  }
+}
+
+function draw(){
+  if(dirty)renderGrid();
+  ctx.clearRect(0,0,cv.width,cv.height);ctx.drawImage(off,0,0);
+  if(piece){ctx.fillStyle=BUILD;for(const a of piece.arms)for(const c of a.cells)ctx.fillRect((c%GW)*cs,((c/GW)|0)*cs,cs,cs)}
+  if(flashT>0){ctx.fillStyle='rgba(255,255,255,'+(flashT/.45*.8)+')';for(const c of flash)ctx.fillRect((c%GW)*cs,((c/GW)|0)*cs,cs,cs)}
+  for(const b of balls){
+    const x=b.x*cs,y=b.y*cs,r=R*cs*1.15;
+    ctx.fillStyle='rgba(255,106,77,.25)';ctx.beginPath();ctx.arc(x,y,r*1.7,0,7);ctx.fill();
+    const g=ctx.createRadialGradient(x-r*.35,y-r*.35,r*.1,x,y,r);g.addColorStop(0,'#ffd2c4');g.addColorStop(.45,'#ff6a4d');g.addColorStop(1,'#c43d26');
+    ctx.fillStyle=g;ctx.beginPath();ctx.arc(x,y,r,0,7);ctx.fill();
+  }
+}
+
+let last=performance.now();
+function loop(t){
+  const dt=Math.min(.05,(t-last)/1000);last=t;
+  if(state==='play'){updatePiece(dt);for(const b of balls)moveBall(b,dt)}
+  if(flashT>0)flashT=Math.max(0,flashT-dt);
+  draw();requestAnimationFrame(loop);
+}
+
+cv.addEventListener('pointerdown',e=>{
+  e.preventDefault();if(state!=='play'||piece)return;
+  const r=cv.getBoundingClientRect();
+  const x=Math.floor((e.clientX-r.left)/r.width*GW),y=Math.floor((e.clientY-r.top)/r.height*GH);
+  if(x<0||y<0||x>=GW||y>=GH||grid[y*GW+x]!==0)return;
+  place(x,y);
+});
+$('rot').addEventListener('click',()=>{shape=(shape+1)%SHAPES.length;drawIcon();beep(300,.05,'triangle',.04)});
+$('pause').addEventListener('click',()=>{if(state==='play'){state='pause';overlay('Пауза','Уровень '+level+', счёт '+score+'.','Продолжить')}});
+$('restart').addEventListener('click',()=>{if(state==='play'||state==='pause'){score=levelStart;startLevel()}});
+$('go').addEventListener('click',()=>{
+  if(state==='menu'||state==='over')newGame();
+  else if(state==='win'){level++;startLevel()}
+  else if(state==='pause'){state='play';$('ov').classList.add('hide');last=performance.now()}
+});
+document.addEventListener('visibilitychange',()=>{if(document.hidden&&state==='play'){state='pause';overlay('Пауза','Уровень '+level+', счёт '+score+'.','Продолжить')}});
+window.addEventListener('resize',layout);
+layout();hud();requestAnimationFrame(loop);
+}
+</script>
+</body>
+</html>
