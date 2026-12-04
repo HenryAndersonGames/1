@@ -63,7 +63,7 @@ body{font-family:Rubik,system-ui,Roboto,sans-serif;color:#fff;background:radial-
   <div id="rotwrap"><button class="btn" id="rot" aria-label="Повернуть"><canvas id="icon" width="120" height="120" style="width:60px;height:60px"></canvas></button><div id="hint">Нажми, чтобы повернуть</div></div>
   <button class="btn" id="restart" aria-label="Заново">↻</button>
 </div>
-<div id="ov"><div id="card"><h1 id="ovt">Отсекай</h1><p id="ovp">Нажми на льдину, чтобы поставить стенку. Отрезай куски без шайбы. Если шайба заденет растущую стенку, теряешь жизнь. Отрежь 75% и проходи дальше.</p><button id="go">Играть</button></div></div>
+<div id="ov"><div id="card"><h1 id="ovt">Отсекай</h1><p id="ovp">Нажми на льдину, чтобы поставить стенку. Фигура выпадает случайно, кнопкой внизу её можно только повернуть. Если шайба заденет растущую стенку, теряешь жизнь. Отрежь 75%, и твоя льдина переходит дальше.</p><button id="go">Играть</button></div></div>
 
 <script>
 {
@@ -72,9 +72,12 @@ const ICE='#e4f3f7',WALL='#ffffff',BUILD='#ff8a5c';
 const $=id=>document.getElementById(id);
 const cv=$('field'),ctx=cv.getContext('2d');
 const off=document.createElement('canvas'),octx=off.getContext('2d');
-const SHAPES=[[[1,0],[0,1]],[[-1,0],[0,1]],[[-1,0],[0,-1]],[[1,0],[0,-1]],[[1,0],[-1,0]],[[0,1],[0,-1]]];
-let cs=10,grid=new Uint8Array(TOTAL),own=new Int8Array(TOTAL),balls=[],piece=null,shape=0;
-let level=1,lives=2,score=0,pct=0,state='menu',dirty=true,flash=[],flashT=0,best=0,levelStart=0;
+const TYPES=[[[1,0],[0,1]],[[1,0],[-1,0]],[[1,0],[-1,0],[0,1]]];
+const rotd=d=>[-d[1],d[0]];
+let cur=null;
+function newShape(){let t=TYPES[Math.floor(Math.random()*TYPES.length)];for(let k=Math.floor(Math.random()*4);k>0;k--)t=t.map(rotd);cur=t;drawIcon()}
+let cs=10,grid=new Uint8Array(TOTAL),own=new Int8Array(TOTAL),balls=[],piece=null,startGrid=new Uint8Array(TOTAL),startBalls=[],baseFilled=0;
+let pops=[],level=1,lives=2,score=0,pct=0,state='menu',dirty=true,flash=[],flashT=0,best=0,levelStart=0;
 try{best=+localStorage.getItem('otsekai_best')||0}catch(e){}
 
 let actx=null;
@@ -93,8 +96,8 @@ function layout(){
 function drawIcon(){
   const c=$('icon').getContext('2d');c.clearRect(0,0,120,120);
   c.strokeStyle='#fff';c.lineWidth=12;c.lineCap='round';
-  const [a,b]=SHAPES[shape];
-  c.beginPath();c.moveTo(60+a[0]*42,60+a[1]*42);c.lineTo(60,60);c.lineTo(60+b[0]*42,60+b[1]*42);c.stroke();
+  if(!cur)return;
+  c.beginPath();for(const d of cur){c.moveTo(60,60);c.lineTo(60+d[0]*42,60+d[1]*42)}c.stroke();
   c.fillStyle='#fff';c.beginPath();c.arc(60,60,10,0,7);c.fill();
 }
 
@@ -112,19 +115,49 @@ function renderGrid(){
   dirty=false;
 }
 
-function spawnBalls(){
-  balls=[];const sp=11+level*1.3;
-  for(let i=0;i<level;i++){
-    const a=(Math.floor(Math.random()*4)*90+45+(Math.random()*24-12))*Math.PI/180;
-    balls.push({x:GW*(.25+Math.random()*.5),y:GH*(.25+Math.random()*.5),vx:Math.cos(a)*sp,vy:Math.sin(a)*sp});
+function clearAt(x,y){const [w,a]=probe(x,y);return !w&&a<0}
+function randomSpot(){
+  for(let k=0;k<4000;k++){const x=R+Math.random()*(GW-2*R),y=R+Math.random()*(GH-2*R);if(clearAt(x,y))return [x,y]}
+  for(let j=0;j<TOTAL;j++)if(grid[j]===0)return [j%GW+.5,(j/GW|0)+.5];
+  return [GW/2,GH/2];
+}
+function ballCount(){return 1+Math.floor((level-1)/2)}
+function setSpeed(b){const sp=11+level*1.3,a=(Math.floor(Math.random()*4)*90+45+(Math.random()*24-12))*Math.PI/180;b.vx=Math.cos(a)*sp;b.vy=Math.sin(a)*sp}
+// keep the carved map: scale the remaining region up to fill the field, a bit smaller each level
+function carryMap(){
+  let bx0=GW,by0=GH,bx1=-1,by1=-1;
+  for(let j=0;j<TOTAL;j++)if(grid[j]!==1){const x=j%GW,y=j/GW|0;if(x<bx0)bx0=x;if(x>bx1)bx1=x;if(y<by0)by0=y;if(y>by1)by1=y}
+  if(bx1<0){grid.fill(0);return}
+  const bw=bx1-bx0+1,bh=by1-by0+1,f=Math.max(.72,1-(level-1)*.04);
+  const sc=Math.min(GW*f/bw,GH*f/bh),ox=(GW-bw*sc)/2,oy=(GH-bh*sc)/2;
+  const old=grid.slice();grid.fill(1);
+  for(let y=0;y<GH;y++)for(let x=0;x<GW;x++){
+    const sx=Math.floor((x+.5-ox)/sc)+bx0,sy=Math.floor((y+.5-oy)/sc)+by0;
+    if(sx>=bx0&&sx<=bx1&&sy>=by0&&sy<=by1&&old[sy*GW+sx]!==1)grid[y*GW+x]=0;
   }
+  for(const b of balls){b.x=(b.x-bx0)*sc+ox;b.y=(b.y-by0)*sc+oy}
+}
+function placeBalls(){
+  balls=balls.filter(b=>{const j=Math.floor(b.y)*GW+Math.floor(b.x);return j>=0&&j<TOTAL&&grid[j]===0});
+  for(const b of balls)if(!clearAt(b.x,b.y)){const p=randomSpot();b.x=p[0];b.y=p[1]}
+  while(balls.length<ballCount()){const p=randomSpot();balls.push({x:p[0],y:p[1],vx:0,vy:0})}
+  balls.length=Math.min(balls.length,ballCount());
+  for(const b of balls)setSpeed(b);
 }
 
-function startLevel(){
-  grid.fill(0);own.fill(-1);piece=null;flash=[];lives=level+1;pct=0;levelStart=score;
-  spawnBalls();dirty=true;state='play';hud();$('ov').classList.add('hide');
+function startLevel(fresh){
+  if(fresh){grid.fill(0);balls=[]}else carryMap();
+  own.fill(-1);placeBalls();
+  startGrid=grid.slice();startBalls=balls.map(b=>({...b}));
+  beginLevel();
 }
-function newGame(){level=1;score=0;startLevel()}
+function beginLevel(){
+  piece=null;flash=[];lives=level+1;pct=0;levelStart=score;
+  baseFilled=0;for(let j=0;j<TOTAL;j++)if(grid[j]===1)baseFilled++;
+  newShape();dirty=true;state='play';hud();$('ov').classList.add('hide');
+}
+function restartLevel(){grid.set(startGrid);own.fill(-1);balls=startBalls.map(b=>({...b}));score=levelStart;beginLevel()}
+function newGame(){level=1;score=0;startLevel(true)}
 
 function hud(){
   $('lvl').textContent=level;$('score').textContent=score;$('best').textContent='Рекорд '+best;
@@ -162,22 +195,30 @@ function finishArm(i){
 function endPieceCheck(){if(piece&&piece.arms.every(a=>a.done||a.dead))piece=null}
 
 function fill(){
-  const seen=new Uint8Array(TOTAL),st=[];
-  for(const b of balls){const j=Math.floor(b.y)*GW+Math.floor(b.x);if(j>=0&&j<TOTAL&&grid[j]!==1&&!seen[j]){seen[j]=1;st.push(j)}}
-  while(st.length){
-    const j=st.pop(),x=j%GW,y=(j/GW)|0;
-    const n=[x>0?j-1:-1,x<GW-1?j+1:-1,y>0?j-GW:-1,y<GH-1?j+GW:-1];
-    for(const k of n)if(k>=0&&!seen[k]&&grid[k]!==1){seen[k]=1;st.push(k)}
+  const comp=new Int32Array(TOTAL).fill(-1),size=[];
+  for(let j0=0;j0<TOTAL;j0++){
+    if(grid[j0]===1||comp[j0]>=0)continue;
+    const id=size.length,st=[j0];comp[j0]=id;let n=0;
+    while(st.length){
+      const j=st.pop(),x=j%GW,y=(j/GW)|0;n++;
+      const nb=[x>0?j-1:-1,x<GW-1?j+1:-1,y>0?j-GW:-1,y<GH-1?j+GW:-1];
+      for(const k of nb)if(k>=0&&comp[k]<0&&grid[k]!==1){comp[k]=id;st.push(k)}
+    }
+    size.push(n);
   }
+  const bc=b=>{const j=Math.floor(b.y)*GW+Math.floor(b.x);return j>=0&&j<TOTAL?comp[j]:-1};
+  let keep=-1;for(const b of balls){const c=bc(b);if(c>=0&&(keep<0||size[c]>size[keep]))keep=c}
+  const lost=balls.filter(b=>bc(b)!==keep);
+  if(lost.length){balls=balls.filter(b=>bc(b)===keep);for(const b of lost)pops.push({x:b.x,y:b.y,t:.5});beep(220,.25,'triangle',.07)}
   const got=[];
-  for(let j=0;j<TOTAL;j++)if(grid[j]===0&&!seen[j]){grid[j]=1;got.push(j)}
+  for(let j=0;j<TOTAL;j++)if(grid[j]===0&&comp[j]!==keep){grid[j]=1;got.push(j)}
   let filled=0;for(let j=0;j<TOTAL;j++)if(grid[j]===1)filled++;
-  pct=filled/TOTAL*100;
+  pct=TOTAL>baseFilled?(filled-baseFilled)/(TOTAL-baseFilled)*100:100;
   if(got.length){flash=got;flashT=.45;score+=Math.round(got.length*level/2);beep(880,.15,'sine',.06);setTimeout(()=>beep(1180,.18,'sine',.05),70)}
   hud();
   if(pct>=TARGET&&state==='play'){
     const bonus=lives*50*level;score+=bonus;state='win';saveBest();hud();
-    setTimeout(()=>overlay('Уровень '+level+' пройден','Отрезано '+Math.floor(pct)+'%. Бонус за жизни: '+bonus+'. Дальше шайб станет больше.','Дальше'),350);
+    setTimeout(()=>overlay('Уровень '+level+' пройден','Отрезано '+Math.floor(pct)+'%. Бонус за жизни: '+bonus+'. Твоя льдина переходит на следующий уровень.','Дальше'),350);
     beep(523,.15);setTimeout(()=>beep(659,.15),120);setTimeout(()=>beep(784,.25),240);
   }
 }
@@ -185,10 +226,10 @@ function fill(){
 function saveBest(){if(score>best){best=score;try{localStorage.setItem('otsekai_best',best)}catch(e){}}hud()}
 
 function place(x,y){
-  const S=SHAPES[shape],j=y*GW+x;
+  const S=cur,j=y*GW+x;
   piece={arms:S.map(d=>({dx:d[0],dy:d[1],hx:x,hy:y,acc:0,cells:[],done:false,dead:false}))};
   grid[j]=2;own[j]=0;piece.arms[0].cells.push(j);
-  beep(440,.07,'square',.04);
+  beep(440,.07,'square',.04);newShape();
 }
 
 function updatePiece(dt){
@@ -222,6 +263,7 @@ function draw(){
   ctx.clearRect(0,0,cv.width,cv.height);ctx.drawImage(off,0,0);
   if(piece){ctx.fillStyle=BUILD;for(const a of piece.arms)for(const c of a.cells)ctx.fillRect((c%GW)*cs,((c/GW)|0)*cs,cs,cs)}
   if(flashT>0){ctx.fillStyle='rgba(255,255,255,'+(flashT/.45*.8)+')';for(const c of flash)ctx.fillRect((c%GW)*cs,((c/GW)|0)*cs,cs,cs)}
+  for(const p of pops){ctx.strokeStyle='rgba(255,106,77,'+(p.t*2)+')';ctx.lineWidth=cs*.4;ctx.beginPath();ctx.arc(p.x*cs,p.y*cs,R*cs*(1+(.5-p.t)*6),0,7);ctx.stroke()}
   for(const b of balls){
     const x=b.x*cs,y=b.y*cs,r=R*cs*1.15;
     ctx.fillStyle='rgba(255,106,77,.25)';ctx.beginPath();ctx.arc(x,y,r*1.7,0,7);ctx.fill();
@@ -235,6 +277,7 @@ function loop(t){
   const dt=Math.min(.05,(t-last)/1000);last=t;
   if(state==='play'){updatePiece(dt);for(const b of balls)moveBall(b,dt)}
   if(flashT>0)flashT=Math.max(0,flashT-dt);
+  for(const p of pops)p.t-=dt;pops=pops.filter(p=>p.t>0);
   draw();requestAnimationFrame(loop);
 }
 
@@ -245,12 +288,12 @@ cv.addEventListener('pointerdown',e=>{
   if(x<0||y<0||x>=GW||y>=GH||grid[y*GW+x]!==0)return;
   place(x,y);
 });
-$('rot').addEventListener('click',()=>{shape=(shape+1)%SHAPES.length;drawIcon();beep(300,.05,'triangle',.04)});
+$('rot').addEventListener('click',()=>{if(cur){cur=cur.map(rotd);drawIcon()}beep(300,.05,'triangle',.04)});
 $('pause').addEventListener('click',()=>{if(state==='play'){state='pause';overlay('Пауза','Уровень '+level+', счёт '+score+'.','Продолжить')}});
-$('restart').addEventListener('click',()=>{if(state==='play'||state==='pause'){score=levelStart;startLevel()}});
+$('restart').addEventListener('click',()=>{if(state==='play'||state==='pause'){restartLevel()}});
 $('go').addEventListener('click',()=>{
   if(state==='menu'||state==='over')newGame();
-  else if(state==='win'){level++;startLevel()}
+  else if(state==='win'){level++;startLevel(false)}
   else if(state==='pause'){state='play';$('ov').classList.add('hide');last=performance.now()}
 });
 document.addEventListener('visibilitychange',()=>{if(document.hidden&&state==='play'){state='pause';overlay('Пауза','Уровень '+level+', счёт '+score+'.','Продолжить')}});
